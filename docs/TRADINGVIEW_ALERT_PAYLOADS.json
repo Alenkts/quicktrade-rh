@@ -1,0 +1,26 @@
+[
+  {
+    "description": "Open Long Call Alert (TradingView UI format using {{time}}). Replace auth_token with the value of QT_WEBHOOK_SECRET before pasting into TradingView; never commit the real secret.",
+    "auth_token": "${QT_WEBHOOK_SECRET}",
+    "schema_version": "1",
+    "alert_id": "call-{{ticker}}-C-{{time}}",
+    "sent_at": "{{time}}",
+    "strategy_id": "qqq-alerts",
+    "strategy_version": "2026.07.18",
+    "action": "OPEN_LONG_CALL",
+    "ticker": "{{ticker}}",
+    "target_dte": 0
+  },
+  {
+    "description": "Open Long Put Alert (TradingView UI format using {{time}}). Replace auth_token with the value of QT_WEBHOOK_SECRET before pasting into TradingView; never commit the real secret.",
+    "auth_token": "${QT_WEBHOOK_SECRET}",
+    "schema_version": "1",
+    "alert_id": "put-{{ticker}}-P-{{time}}",
+    "sent_at": "{{time}}",
+    "strategy_id": "qqq-alerts",
+    "strategy_version": "2026.07.18",
+    "action": "OPEN_LONG_PUT",
+    "ticker": "{{ticker}}",
+    "target_dte": 0
+  }
+]
