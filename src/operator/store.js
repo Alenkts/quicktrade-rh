@@ -237,7 +237,14 @@ export class OperatorStore {
       insert.run(id, name, environment, type, '127.0.0.1', port, 17, timestamp);
     }
     const selected = this.db.prepare('SELECT id FROM connection_profiles WHERE selected=1').get();
-    if (!selected) this.db.prepare("UPDATE connection_profiles SET selected=1 WHERE id='paper-tws'").run();
+    // Robinhood is this app's default broker (CoreConfig.broker_mode
+    // defaults to "robinhood", not IBKR -- see config.py and README.md's
+    // opening line). A fresh install's dashboard defaulting to an IBKR
+    // profile here contradicted that on first launch, showing IBKR
+    // host/port/client-ID fields before the operator ever touched the
+    // dropdown. Only fires when nothing is selected at all (a genuinely
+    // fresh database) -- never overrides an operator's own later choice.
+    if (!selected) this.db.prepare("UPDATE connection_profiles SET selected=1 WHERE id='robinhood-sim'").run();
     this.#insertSetting('management_defaults', {
       manualMode: 'APP_MANAGED',
       tradingviewMode: 'APP_MANAGED',
@@ -282,9 +289,9 @@ export class OperatorStore {
   }
 
   // The operator's currently selected connection profile, or null. The schema
-  // guarantees at most one (`one_selected_connection_profile`), and #ensureSeed
-  // selects `paper-tws` when a fresh database has none -- but this must still
-  // tolerate null rather than assume, because callers use it to derive
+  // guarantees at most one (`one_selected_connection_profile`), and #seed()
+  // selects `robinhood-sim` when a fresh database has none -- but this must
+  // still tolerate null rather than assume, because callers use it to derive
   // capital-per-trade for a real order and a wrong default is worse than none.
   getSelectedProfile() {
     const row = this.db.prepare('SELECT * FROM connection_profiles WHERE selected=1').get();

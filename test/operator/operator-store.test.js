@@ -208,6 +208,35 @@ test('manual intent supports TARGET_RANGE strike selection without an expiry/str
   }
 });
 
+test('a fresh database defaults the selected profile to Robinhood, this app\'s default broker', () => {
+  // CoreConfig.broker_mode defaults to "robinhood" (config.py), not IBKR --
+  // a fresh install's dashboard defaulting to an IBKR connection profile
+  // here would show IBKR host/port/client-ID fields before the operator
+  // ever touched the "Named profile" dropdown, contradicting that default.
+  const store = new OperatorStore(':memory:');
+  try {
+    const selected = store.getSelectedProfile();
+    assert.ok(selected, 'a fresh database must have exactly one selected profile');
+    assert.equal(selected.id, 'robinhood-sim');
+  } finally {
+    store.close();
+  }
+});
+
+test('an operator\'s own profile selection is never overridden by re-seeding', () => {
+  const store = new OperatorStore(':memory:');
+  try {
+    store.updateProfile('paper-tws', { host: '127.0.0.1', port: 7497, clientId: 71, selected: true });
+    // #seed()'s default-selection fallback only fires when nothing is
+    // selected at all -- re-running it (e.g. a second OperatorStore
+    // construction against the same file) must never silently move an
+    // operator's already-made choice back to the fresh-install default.
+    assert.equal(store.getSelectedProfile().id, 'paper-tws');
+  } finally {
+    store.close();
+  }
+});
+
 test('seeded connection profiles have no capital-per-trade configured by default', () => {
   const store = new OperatorStore(':memory:');
   try {
