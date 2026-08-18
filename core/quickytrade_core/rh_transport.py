@@ -106,6 +106,25 @@ def _stable_con_id(key: str) -> int:
     return int.from_bytes(digest[:6], "big") % 100_000_000
 
 
+def _to_order_id(value: Any) -> int | str | None:
+    """Mirror ``engine._to_order_id`` exactly (duplicated rather than
+    imported, to avoid rh_transport depending on the orchestration module).
+
+    ``ExecutionEngine.reconcile_protection_legs`` and
+    ``_raw_submitted_protection_by_group`` look up a protection leg's fill
+    evidence via ``executions_for_order_identity(order_id=_to_order_id(leg
+    ["broker_order_id"]))`` whenever the leg carries no ``perm_id`` -- which
+    is always, on Robinhood (this transport never returns one). Every
+    execution row recorded here must therefore carry the identical
+    conversion of the same broker order id, or that lookup can never match
+    and a filled protection leg would never resolve to FILLED.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    return int(text) if text.isdigit() else text
+
+
 def _decimal_or_none(value: Any) -> Decimal | None:
     if value is None or value == "":
         return None
@@ -1034,7 +1053,10 @@ class RobinhoodTransport:
             record = ExecutionRecord(
                 exec_id=f"RHSIM:{order.order_id}",
                 order_ref=order.order_ref or None,
-                order_id=None,
+                # Must match _to_order_id(leg["broker_order_id"]) exactly --
+                # see _to_order_id's docstring. The simulated order id is the
+                # same string the protection leg's broker_order_id carries.
+                order_id=_to_order_id(order.order_id),
                 perm_id=None,
                 account=order.account,
                 con_id=order.contract.con_id,
@@ -1117,7 +1139,13 @@ class RobinhoodTransport:
                 record = ExecutionRecord(
                     exec_id=exec_id,
                     order_ref=order_ref,
-                    order_id=None,
+                    # Must match _to_order_id(leg["broker_order_id"]) exactly
+                    # -- see _to_order_id's docstring. Without this, a filled
+                    # protection leg could never resolve to FILLED via broker
+                    # execution evidence, and the synthetic OCO cancel this
+                    # feeds (ExecutionEngine._cancel_protection_leg_on_sibling_fill)
+                    # would never fire on the real Robinhood path.
+                    order_id=_to_order_id(broker_order_id),
                     perm_id=None,
                     account=account,
                     con_id=_stable_con_id(occ) if occ else None,
