@@ -116,6 +116,7 @@ let coreSnapshot = {
   checkedAt: null,
   reason: MODE === 'paper_tws' ? 'TWS_CORE_NOT_CHECKED' : 'CAPTURE_ONLY',
   accountMask: null,
+  robinhoodAuthRequired: false,
 };
 
 // Mirrors coreSnapshot exactly (see checkCore/checkPositions below), but for
@@ -216,7 +217,20 @@ function startCoreProcess() {
   const profiles = operatorStore.listProfiles();
   const selectedProfile = profiles.find((p) => p.selected);
   const coreEnv = { ...process.env, PYTHONPATH: '.' };
-  if (selectedProfile) {
+  if (selectedProfile?.gatewayType === 'ROBINHOOD') {
+    // Robinhood has no host/socket-port/client-ID concept -- those three
+    // stay whatever the inherited environment already has (or the core's
+    // own defaults). QT_BROKER_MODE/QT_RH_SIMULATED are the only profile-
+    // derived overrides that mean anything for this gateway type.
+    coreEnv.QT_BROKER_MODE = 'robinhood';
+    // This profile ("Robinhood - App-Simulated") is never a broker-provided
+    // paper account -- Robinhood has none -- only this app's own local fill
+    // simulation. QT_RH_SIMULATED honors an operator override (e.g. a
+    // dashboard toggle wired to it later) but otherwise defaults true here,
+    // matching what the profile's own name promises.
+    if (coreEnv.QT_RH_SIMULATED === undefined) coreEnv.QT_RH_SIMULATED = 'true';
+  } else if (selectedProfile) {
+    coreEnv.QT_BROKER_MODE = 'ibkr';
     coreEnv.QT_IBKR_HOST = selectedProfile.host;
     coreEnv.QT_IBKR_PORT = String(selectedProfile.port);
     coreEnv.QT_IBKR_CLIENT_ID = String(selectedProfile.clientId);
@@ -812,6 +826,7 @@ async function checkCore() {
     coreSnapshot = {
       ready: false, environment: null, ibkrHost: null, ibkrPort: null, strikeSelection: null,
       status: 'BLOCKED', checkedAt: new Date().toISOString(), reason: 'TWS_CORE_TOKEN_NOT_CONFIGURED',
+      robinhoodAuthRequired: false,
     };
     return coreSnapshot;
   }
@@ -851,6 +866,11 @@ async function checkCore() {
       checkedAt: new Date().toISOString(),
       reason: ready ? null : machineCode(result.code, 'TWS_CORE_NOT_READY'),
       accountMask: typeof result.accountMask === 'string' ? result.accountMask : null,
+      // Lets the dashboard show "connect Robinhood" specifically, rather
+      // than a generic not-ready message, whenever this is the actual
+      // reason. Defaults closed (false) on anything but an explicit true
+      // from the core.
+      robinhoodAuthRequired: result.robinhoodAuthRequired === true,
     };
   } catch {
     coreSnapshot = {
@@ -863,6 +883,7 @@ async function checkCore() {
       checkedAt: new Date().toISOString(),
       reason: 'TWS_CORE_UNAVAILABLE',
       accountMask: null,
+      robinhoodAuthRequired: false,
     };
   }
   return coreSnapshot;
@@ -1639,6 +1660,47 @@ async function route(req, res) {
     });
   }
 
+  // Thin, credential-blind proxy: the username/password/mfaCode the operator
+  // typed into this app's own dashboard are read once, forwarded straight to
+  // the core's /private/v1/robinhood/login over the already-authenticated
+  // loopback boundary, and never logged, stored, or echoed by this process --
+  // see jsonBody's own no-persistence contract and _robinhood_login's
+  // matching one on the core side.
+  if (url.pathname === '/api/robinhood/login' && req.method === 'POST') {
+    if (MODE !== 'paper_tws') {
+      return json(res, 400, { authenticated: false, detail: 'CAPTURE_ONLY_MODE' });
+    }
+    if (CORE_TOKEN.length < 32) {
+      return json(res, 503, { authenticated: false, detail: 'TWS_CORE_TOKEN_NOT_CONFIGURED' });
+    }
+    let credentials;
+    try {
+      credentials = await jsonBody(req);
+    } catch (error) {
+      return operatorError(res, error);
+    }
+    let response;
+    try {
+      response = await fetch(`${CORE_URL}/private/v1/robinhood/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${CORE_TOKEN}` },
+        body: JSON.stringify({
+          username: credentials.username,
+          password: credentials.password,
+          mfaCode: credentials.mfaCode,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      return json(res, 503, { authenticated: false, detail: 'ROBINHOOD_LOGIN_CORE_UNAVAILABLE' });
+    }
+    const result = await response.json().catch(() => ({ authenticated: false, detail: 'ROBINHOOD_LOGIN_RESPONSE_INVALID' }));
+    // Re-check readiness immediately so the dashboard's next render reflects
+    // a successful login without waiting for the next poll interval.
+    await checkCore();
+    return json(res, response.ok ? 200 : response.status, { ...result, core: coreSnapshot });
+  }
+
   if (url.pathname === '/api/connection-profiles' && req.method === 'GET') {
     const items = operatorStore.listProfiles().map(overlayProfile);
     return json(res, 200, {
@@ -1948,14 +2010,42 @@ const ingressServer = http.createServer((req, res) => ingressRoute(req, res).cat
 
 let mainListenerReady = false;
 let ingressListenerReady = false;
+
+// Opt-in single-terminal startup: with this set, `npm start` alone brings up
+// the dashboard AND the execution core (Robinhood or IBKR, whichever the
+// selected connection profile names) -- no second terminal running
+// `python3 -m quickytrade_core` by hand, and no dashboard click needed
+// either. Defaults OFF: this process starting a broker-connected core is a
+// side effect the operator should ask for explicitly, not one `npm start`
+// triggers silently by default (the same reasoning AGENTS.md applies to
+// every other automated broker-facing action). A `QT_CORE_URL` pointed at
+// an external core is left alone either way -- startCoreProcess() only ever
+// spawns a second local process, it does not touch that setting.
+function maybeAutoStartCore() {
+  if (!mainListenerReady || !ingressListenerReady) return;
+  if (process.env.QT_AUTO_START_CORE !== 'true') return;
+  if (MODE !== 'paper_tws') {
+    console.log('QT_AUTO_START_CORE is set but QT_TRADING_MODE is not paper_tws; not starting a core.');
+    return;
+  }
+  const result = startCoreProcess();
+  if (result.started) {
+    console.log('QT_AUTO_START_CORE: execution core process starting.');
+  } else {
+    console.log(`QT_AUTO_START_CORE: core process not started (${result.reason}).`);
+  }
+}
+
 server.listen(PORT, '127.0.0.1', () => {
   mainListenerReady = true;
   console.log(`QuickyTrade running at http://127.0.0.1:${PORT}`);
   console.log(`TradingView mode: ${MODE}; webhook authentication: ${WEBHOOK_CONFIGURED ? 'configured' : 'not configured'}`);
+  maybeAutoStartCore();
 });
 ingressServer.listen(INGRESS_PORT, '127.0.0.1', () => {
   ingressListenerReady = true;
   console.log(`TradingView-only ingress at http://127.0.0.1:${INGRESS_PORT}/webhooks/tradingview`);
+  maybeAutoStartCore();
 });
 
 const drainTimer = setInterval(() => drainQueue().catch(() => {}), 2_000);

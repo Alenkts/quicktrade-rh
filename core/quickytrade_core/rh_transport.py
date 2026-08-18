@@ -231,14 +231,100 @@ class RobinhoodTransport:
             )
 
     def _login_robinhood(self) -> bool:
-        """Log into Robinhood using cached pickle or environment credentials.
+        """Log into Robinhood using a cached pickle or environment credentials.
 
-        Returns True **only** when authentication is proven: either the login
-        response itself carries an access token / cached-session detail, or an
-        authenticated read-only account call succeeds afterwards. Every
-        failure path returns False rather than raising, so the caller decides
-        what an unproven session means (fatal in live mode, tolerated in
-        simulated mode where no broker call is ever made).
+        Thin wrapper around ``_attempt_login`` supplying env-sourced
+        credentials -- see that method for the proof contract. This is the
+        only call site used automatically on ``start()``; an operator
+        submitting credentials through the app instead goes through
+        ``login_with_credentials`` below.
+        """
+        mfa_code = None
+        mfa_secret = self.config.rh_mfa_secret
+        if mfa_secret and _PYOTP_AVAILABLE:
+            try:
+                mfa_code = pyotp.TOTP(mfa_secret.strip()).now()
+            except Exception as e:
+                logger.warning("RobinhoodTransport: failed to generate TOTP: %s", e)
+        proven, _detail = self._attempt_login(
+            username=self.config.rh_username or None,
+            password=self.config.rh_password or None,
+            mfa_code=mfa_code,
+            require_credentials_or_pickle=True,
+        )
+        return proven
+
+    def login_with_credentials(
+        self, *, username: str, password: str, mfa_code: str | None = None
+    ) -> dict[str, Any]:
+        """Authenticate using credentials supplied through the app itself
+        (the dashboard's Robinhood-session panel), rather than
+        ``ROBINHOOD_USERNAME``/``ROBINHOOD_PASSWORD`` environment variables.
+
+        Only ``robin_stocks``' own session pickle (``rh_pickle_path``) is
+        ever persisted to disk -- exactly the same file the env-credential
+        path writes to (``store_session=True``). The raw password and any
+        one-time MFA code passed in here are used for this single login
+        attempt and are never written to ``self``, a log line, or any
+        durable store; only the boolean outcome and a scrubbed detail string
+        survive the call. This mirrors AGENTS.md's boundary: entering a
+        password happens in the operator's own local app, in a field the
+        operator controls, over the loopback-only core boundary -- not a
+        third-party site, and not something this codebase automates on the
+        operator's behalf.
+
+        On proof, updates connection state exactly like a successful
+        ``start()`` so ``readiness()``/``health()`` reflect it immediately,
+        without requiring a process restart.
+        """
+        if self.config.broker_mode != "robinhood":
+            return {"authenticated": False, "detail": "ROBINHOOD_MODE_NOT_ACTIVE"}
+        if not username or not password:
+            return {"authenticated": False, "detail": "USERNAME_AND_PASSWORD_REQUIRED"}
+        with self._lock:
+            proven, detail = self._attempt_login(
+                username=username,
+                password=password,
+                mfa_code=mfa_code or None,
+                require_credentials_or_pickle=False,
+            )
+            self._authenticated = proven
+            if proven:
+                self._connected = True
+                self._server_time_received = True
+                self._reconciled = True
+                self._blocking_reason = None
+                logger.info("RobinhoodTransport: session authenticated via app-submitted credentials")
+            elif not self.config.rh_simulated:
+                # Live mode: an unproven attempt must not leave a stale
+                # "connected" state in place from an earlier session -- the
+                # same fail-closed contract start() enforces.
+                self._connected = False
+                self._server_time_received = False
+                self._reconciled = False
+                self._blocking_reason = (
+                    f"ROBINHOOD_AUTHENTICATION_UNPROVEN: {detail}"
+                )
+        return {"authenticated": proven, "detail": detail}
+
+    def _attempt_login(
+        self,
+        *,
+        username: str | None,
+        password: str | None,
+        mfa_code: str | None,
+        require_credentials_or_pickle: bool,
+    ) -> tuple[bool, str]:
+        """Shared proof logic for both the env-sourced and app-submitted
+        login paths.
+
+        Returns ``(proven, detail)``. ``detail`` is always a short,
+        static/enum-like string -- never a raw ``robin_stocks`` response
+        body or exception message -- so it is safe to return over the HTTP
+        boundary and to log. Every failure path returns rather than raises,
+        so callers decide what an unproven session means (fatal in live
+        mode, tolerated in simulated mode where no broker call is ever
+        made).
         """
         orig_input = builtins.input
         orig_getpass = getpass.getpass
@@ -250,49 +336,59 @@ class RobinhoodTransport:
         getpass.getpass = _no_interactive
 
         try:
+            if not _ROBIN_STOCKS_AVAILABLE:
+                return False, "ROBIN_STOCKS_UNAVAILABLE"
             pickle_path = self.config.rh_pickle_path or (Path.home() / ".tokens" / "robinhood.pickle")
-            username = self.config.rh_username
-            password = self.config.rh_password
-            mfa_secret = self.config.rh_mfa_secret
-
-            mfa_code = None
-            if mfa_secret and _PYOTP_AVAILABLE:
-                try:
-                    mfa_code = pyotp.TOTP(mfa_secret.strip()).now()
-                except Exception as e:
-                    logger.warning("RobinhoodTransport: failed to generate TOTP: %s", e)
-
-            if not (pickle_path.exists() or (username and password)):
+            if require_credentials_or_pickle and not (pickle_path.exists() or (username and password)):
                 logger.warning(
                     "RobinhoodTransport: no cached session at %s and no username/password configured",
                     pickle_path,
                 )
-                return False
+                return False, "NO_CACHED_SESSION_OR_CREDENTIALS"
 
-            res = rh.login(
-                username=username or None,
-                password=password or None,
-                mfa_code=mfa_code,
-                store_session=True,
-                pickle_name=str(pickle_path),
-            )
+            try:
+                res = rh.login(
+                    username=username,
+                    password=password,
+                    mfa_code=mfa_code,
+                    store_session=True,
+                    pickle_name=str(pickle_path),
+                )
+            except Exception as e:
+                # Log only the exception type, never str(e): some libraries embed
+                # request parameters in exception text, and a submitted password must
+                # never end up in a log line regardless of what raised.
+                logger.warning("RobinhoodTransport: exception during login: %s", type(e).__name__)
+                return False, "LOGIN_REQUEST_FAILED"
+
             proven = bool(
                 isinstance(res, dict)
                 and (res.get("access_token") or "logged in using" in str(res.get("detail", "")))
             )
-            if not proven:
-                logger.warning("RobinhoodTransport: session login response did not prove a session: %s", res)
-                # Second, independent proof attempt: an authenticated
-                # read-only call. Robinhood returns an unauthenticated error
-                # (or nothing usable) without a valid session, so a populated
-                # account profile is real evidence rather than an assumption.
-                proven = self._verify_session_with_account_read()
             if proven:
                 logger.info("RobinhoodTransport: successfully authenticated to Robinhood")
-            return proven
+                return True, "AUTHENTICATED"
+            logger.warning("RobinhoodTransport: session login response did not prove a session: %s", res)
+            # Second, independent proof attempt: an authenticated read-only
+            # call. Robinhood returns an unauthenticated error (or nothing
+            # usable) without a valid session, so a populated account
+            # profile is real evidence rather than an assumption.
+            if self._verify_session_with_account_read():
+                logger.info("RobinhoodTransport: successfully authenticated to Robinhood")
+                return True, "AUTHENTICATED"
+            # robin_stocks surfaces an MFA/device-verification challenge as
+            # a dict without access_token but often with a "challenge" or
+            # "verification_workflow" key rather than raising -- distinguish
+            # that from a flat invalid-credentials rejection so the operator
+            # knows whether to check their phone/email/authenticator and
+            # retry with a code, rather than re-typing the same password.
+            if isinstance(res, dict) and (res.get("challenge") or res.get("verification_workflow")):
+                return False, "MFA_OR_DEVICE_VERIFICATION_REQUIRED"
+            return False, "AUTHENTICATION_NOT_PROVEN"
         except Exception as e:
-            logger.warning("RobinhoodTransport: exception during login: %s", e)
-            return False
+            # Same reasoning as above -- type name only, never str(e).
+            logger.warning("RobinhoodTransport: unexpected exception during login: %s", type(e).__name__)
+            return False, "LOGIN_ATTEMPT_FAILED"
         finally:
             builtins.input = orig_input
             getpass.getpass = orig_getpass

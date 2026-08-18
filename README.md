@@ -92,12 +92,60 @@ public-edge listener that exposes only webhook ingress and minimal health.
 Point ngrok or another authenticated, rate-limited TLS edge at port `4180`;
 never expose port `4173`.
 
-## Start the controlled paper adapter
+## Start the execution core (Robinhood, single terminal)
 
-First start a manually authenticated paper TWS or IB Gateway session. Then, in
-one terminal:
+**Robinhood has no broker-provided paper-trading account** — unlike IBKR's
+real `DU...` paper accounts, there is no Robinhood sandbox to point at.
+`QT_RH_SIMULATED=true` (the default) is this app's own local fill simulation:
+no order, quote, or credential ever reaches Robinhood in that mode. The only
+way to touch the real Robinhood API — even to just verify a session — is live
+mode, gated the same way every other live action in this app is gated.
+
+Everything runs from one terminal:
 
 ```bash
+export QT_WEBHOOK_SECRET='replace-with-a-long-random-secret'
+export QT_CORE_TOKEN='replace-with-a-different-long-random-secret'
+export QT_ALLOWED_TICKERS='QQQ'
+export QT_TRADING_MODE='paper_tws'
+npm start
+```
+
+Then open `http://127.0.0.1:4173`, open **Settings**, and press **START** in
+the "EXECUTION CORE PROCESS" panel — the dashboard spawns
+`python3 -m quickytrade_core` for you, using the same terminal's environment
+and whichever connection profile is selected (the seeded "Robinhood -
+App-Simulated" profile by default). To skip that click entirely, export
+`QT_AUTO_START_CORE=true` before `npm start` and the core comes up
+automatically once both listeners are bound.
+
+**Capturing a Robinhood session happens in the app, not a config file.** The
+same Settings dialog has a "ROBINHOOD SESSION" panel — enter the Robinhood
+username, password, and (if Robinhood challenges the login) a 6-digit MFA
+code, then press **CONNECT ROBINHOOD**. The password is forwarded once, over
+the loopback boundary this app already uses for orders, straight into
+`robin_stocks.login()`; it is never written to disk or logged. Only
+Robinhood's own resulting session token is cached (at
+`~/.tokens/robinhood.pickle`, or `QT_RH_PICKLE_PATH`), so you do not need to
+re-enter credentials on every restart. `ROBINHOOD_USERNAME`/
+`ROBINHOOD_PASSWORD`/`ROBINHOOD_MFA` environment variables remain available as
+an alternative for fully headless/unattended restarts, but the in-app flow is
+the default path. Connecting a session is only required for a *live*
+Robinhood connection — App-Simulated mode never needs it.
+
+New app-managed alerts remain execution-ineligible until fills, commissions,
+partial-fill/cancel handling, and reconciliation are fully projected into the
+app. See "Robinhood" in `core/README.md` for the exact live setup.
+
+## Start the controlled paper adapter (IBKR, alternate broker)
+
+IBKR remains selectable with any `QT_BROKER_MODE` other than `robinhood`, and
+does have a real broker-provided paper account (`DU...`). First start a
+manually authenticated paper TWS or IB Gateway session. Then, in one
+terminal:
+
+```bash
+export QT_BROKER_MODE='ibkr'
 export QT_IBKR_PAPER_ACCOUNT='DU...'
 export QT_IBKR_PAPER_ACCOUNT_ALLOWLIST='DU...'
 export QT_ALLOWED_SYMBOLS='QQQ'
@@ -115,6 +163,11 @@ export QT_ALLOWED_TICKERS='QQQ'
 export QT_TRADING_MODE='paper_tws'
 npm start
 ```
+
+(The dashboard's EXECUTION CORE PROCESS panel and `QT_AUTO_START_CORE` work
+here too, once the "Paper - TWS"/"Paper - Gateway" connection profile is
+selected instead of the Robinhood one — a second terminal is only needed if
+you'd rather run the core by hand.)
 
 This mode currently verifies the controlled paper adapter and readiness only.
 New app-managed alerts remain execution-ineligible until fills, commissions,

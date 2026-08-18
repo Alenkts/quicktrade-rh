@@ -1025,6 +1025,7 @@ function renderRuntime() {
   ingressPill.className = `status-pill ${configured && ledgerReady ? 'ok' : 'blocked'}`;
 
   renderStrikeSelection(runtime.core?.strikeSelection || null);
+  renderRobinhoodSession();
 
   const banner = $('#safetyBanner');
   clear(banner);
@@ -1680,6 +1681,69 @@ async function submitFlatten() {
   }
 }
 
+function renderRobinhoodSession() {
+  const core = state.runtime?.core || {};
+  const pill = $('#robinhoodSessionPill');
+  const note = $('#robinhoodSessionNote');
+  if (!pill || !note) return; // Settings dialog not open yet; nothing to update.
+  if (core.checkedAt == null && core.status == null) {
+    pill.textContent = 'UNKNOWN';
+    pill.className = 'status-pill';
+    note.textContent = 'Robinhood session status is unavailable until the execution core responds.';
+    return;
+  }
+  if (core.robinhoodAuthRequired === true) {
+    pill.textContent = 'NOT CONNECTED';
+    pill.className = 'status-pill blocked';
+    note.textContent = 'The execution core is running but has no proven Robinhood session. Enter credentials below and press CONNECT ROBINHOOD.';
+    return;
+  }
+  if (core.ready === true) {
+    pill.textContent = 'READY';
+    pill.className = 'status-pill ok';
+    note.textContent = `Execution core reports a ready ${core.environment || 'UNVERIFIED'} session${core.accountMask ? ` (${core.accountMask})` : ''}.`;
+    return;
+  }
+  pill.textContent = 'UNKNOWN';
+  pill.className = 'status-pill';
+  note.textContent = 'Execution core is not reporting Robinhood-specific readiness right now -- start or restart the core process above, then refresh.';
+}
+
+async function robinhoodLogin(button) {
+  const username = $('#robinhoodUsername').value.trim();
+  const password = $('#robinhoodPassword').value;
+  const mfaCode = $('#robinhoodMfaCode').value.trim();
+  if (!username || !password) {
+    notify('Enter a Robinhood username and password first.');
+    return;
+  }
+  button.disabled = true;
+  try {
+    const result = await api('/api/robinhood/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username, password, mfaCode: mfaCode || undefined }),
+    });
+    // Never let the password linger in the DOM/memory longer than the single
+    // submit needs it for -- clear both fields regardless of outcome.
+    $('#robinhoodPassword').value = '';
+    $('#robinhoodMfaCode').value = '';
+    if (result.core) {
+      state.runtime = { ...state.runtime, core: result.core };
+      renderRuntime();
+    }
+    renderRobinhoodSession();
+    notify(result.authenticated
+      ? 'Robinhood session connected.'
+      : `Not authenticated: ${result.detail || 'unknown reason'}. If Robinhood is asking you to verify this device, check your email or the Robinhood app, then retry with the 6-digit code.`);
+  } catch (error) {
+    $('#robinhoodPassword').value = '';
+    notifyFailure('ROBINHOOD LOGIN', `${error.code ? `${error.code}: ` : ''}${error.message}`, { code: error.code });
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function renderCoreProcess(snapshot) {
   if (!snapshot) return;
   const pillLabel = { stopped: 'STOPPED', starting: 'STARTING', running: 'RUNNING', exited: 'EXITED' }[snapshot.state] || 'UNKNOWN';
@@ -1771,6 +1835,7 @@ $('#startCoreProcess').addEventListener('click', (event) => coreProcessAction('s
 $('#restartCoreProcess').addEventListener('click', (event) => coreProcessAction('restart', event.target));
 $('#stopCoreProcess').addEventListener('click', (event) => coreProcessAction('stop', event.target));
 $('#refreshCoreProcess').addEventListener('click', loadCoreProcess);
+$('#robinhoodLogin').addEventListener('click', (event) => robinhoodLogin(event.target));
 $('#closeSettings').addEventListener('click', () => {
   $('#settingsDialog').close();
 });

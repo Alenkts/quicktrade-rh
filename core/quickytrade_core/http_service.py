@@ -209,6 +209,7 @@ class _Handler(BaseHTTPRequestHandler):
             "/private/v1/preview-trade",
             "/private/v1/place-trade",
             "/private/v1/close-trade",
+            "/private/v1/robinhood/login",
         }:
             self._json(404, {"status": "NOT_FOUND"})
             return
@@ -230,6 +231,9 @@ class _Handler(BaseHTTPRequestHandler):
             request: Any = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._json(400, {"status": "BLOCKED", "code": "INVALID_JSON"})
+            return
+        if self.path == "/private/v1/robinhood/login":
+            self._robinhood_login(request)
             return
         # Defense in depth (the engine's own _parse_request validates the
         # full signal shape regardless): a mis-routed request never reaches
@@ -261,6 +265,49 @@ class _Handler(BaseHTTPRequestHandler):
         # Keep an explicit unknown outcome on 200 so the caller consumes the
         # durable ambiguity code rather than mistaking it for an HTTP failure.
         self._json(200, result.body, close=result.ambiguous)
+
+    def _robinhood_login(self, request: Any) -> None:
+        """Capture a Robinhood session using credentials the operator typed
+        into the app's own dashboard, rather than
+        ``ROBINHOOD_USERNAME``/``ROBINHOOD_PASSWORD`` environment variables.
+
+        The request body (username/password/mfaCode) is read once here,
+        handed straight to ``RobinhoodTransport.login_with_credentials``, and
+        never logged (``log_message`` below is a no-op) or echoed back --
+        the response carries only a boolean outcome and a short, static
+        detail code.
+        """
+        if self.server.config.broker_mode != "robinhood":
+            self._json(400, {"authenticated": False, "detail": "ROBINHOOD_MODE_NOT_ACTIVE"})
+            return
+        transport = self.server.engine.transport
+        if not hasattr(transport, "login_with_credentials"):
+            self._json(503, {"authenticated": False, "detail": "ROBINHOOD_TRANSPORT_UNAVAILABLE"})
+            return
+        if not isinstance(request, dict):
+            self._json(400, {"authenticated": False, "detail": "INVALID_REQUEST_BODY"})
+            return
+        username = request.get("username")
+        password = request.get("password")
+        mfa_code = request.get("mfaCode") or None
+        if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
+            self._json(400, {"authenticated": False, "detail": "USERNAME_AND_PASSWORD_REQUIRED"})
+            return
+        if mfa_code is not None and not isinstance(mfa_code, str):
+            self._json(400, {"authenticated": False, "detail": "INVALID_MFA_CODE"})
+            return
+        try:
+            result = transport.login_with_credentials(username=username, password=password, mfa_code=mfa_code)
+        except Exception:
+            # Never let a transport-internal failure leak exception text
+            # (which could echo the submitted credentials in a traceback)
+            # back over the wire.
+            self._json(503, {"authenticated": False, "detail": "ROBINHOOD_LOGIN_INTERNAL_FAILURE"})
+            return
+        # A well-formed attempt that simply did not prove a session is a
+        # legitimate outcome, not a server error -- 200 either way, exactly
+        # like the durable-ambiguity convention above.
+        self._json(200, result)
 
     def _authorized(self) -> bool:
         supplied = self.headers.get("Authorization", "")

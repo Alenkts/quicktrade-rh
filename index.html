@@ -232,7 +232,7 @@
         </section>
 
         <section class="panel core-process-panel" aria-labelledby="h-tws-core-process">
-          <div class="panel-title"><h2 class="panel-heading" id="h-tws-core-process">TWS CORE PROCESS</h2><span class="status-pill" id="coreProcessPill">UNKNOWN</span></div>
+          <div class="panel-title"><h2 class="panel-heading" id="h-tws-core-process">EXECUTION CORE PROCESS</h2><span class="status-pill" id="coreProcessPill">UNKNOWN</span></div>
           <div class="panel-body">
             <dl class="facts">
               <div><dt>State</dt><dd id="coreProcessState">Unavailable</dd></div>
@@ -246,7 +246,22 @@
               <button class="secondary" id="refreshCoreProcess" type="button">REFRESH</button>
             </div>
             <pre class="core-process-log" id="coreProcessLog"></pre>
-            <p class="field-note">Spawns <code>python3 -m quickytrade_core</code> from this app so a dead core can be recovered without a terminal. Editing <code>.env</code> or <code>core/.env</code> only takes effect on the next start/restart.</p>
+            <p class="field-note">Spawns <code>python3 -m quickytrade_core</code> from this app (Robinhood or IBKR, whichever the connection profile above selects) so a dead core can be recovered without a second terminal. Editing <code>.env</code> or <code>core/.env</code> only takes effect on the next start/restart. Set <code>QT_AUTO_START_CORE=true</code> before <code>npm start</code> to skip clicking START here entirely.</p>
+          </div>
+        </section>
+
+        <section class="panel robinhood-session-panel" aria-labelledby="h-robinhood-session">
+          <div class="panel-title"><h2 class="panel-heading" id="h-robinhood-session">ROBINHOOD SESSION</h2><span class="status-pill" id="robinhoodSessionPill">UNKNOWN</span></div>
+          <div class="panel-body">
+            <p class="field-note"><strong>Robinhood has no broker-provided paper-trading account.</strong> "App-Simulated" mode fabricates fills locally and never contacts Robinhood at all; connecting a session here is only required for a live Robinhood connection, and live order submission additionally requires the separate live-trading confirmation described above.</p>
+            <p class="field-note" id="robinhoodSessionNote">Robinhood session status is unavailable until the execution core responds.</p>
+            <div class="form-grid compact">
+              <label>Username<input id="robinhoodUsername" class="control" autocomplete="username" placeholder="Robinhood username or email"></label>
+              <label>Password<input id="robinhoodPassword" class="control" type="password" autocomplete="current-password" placeholder="Robinhood password"></label>
+              <label>MFA code (if prompted)<input id="robinhoodMfaCode" class="control" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code"></label>
+            </div>
+            <button class="secondary wide" id="robinhoodLogin" type="button">CONNECT ROBINHOOD</button>
+            <p class="field-note">Submitted directly to the execution core over the loopback connection this app already uses for orders. The password is never written to disk or logged by this app; Robinhood's own session token is cached at <code>~/.tokens/robinhood.pickle</code> (or <code>QT_RH_PICKLE_PATH</code>) by the core so you do not need to reconnect every restart. If Robinhood challenges a new device, approve it in your email or the Robinhood app, then retry here with the 6-digit code.</p>
           </div>
         </section>
 

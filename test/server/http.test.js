@@ -52,6 +52,8 @@ function createFakeCore() {
     submissionOutcomes: new Map(),
     healthzReady: true,
     healthzCode: null,
+    robinhoodLoginBehavior: 'AUTHENTICATED',
+    robinhoodLoginCalls: [],
     positionsItems: [],
     positionsBehavior: 'OK',
     reconciliationUnresolved: {
@@ -140,6 +142,16 @@ function createFakeCore() {
           status: 'OK', recentRunsStatus: 'OK', recentRuns: [{ run_id: 1, run_type: 'PERIODIC' }],
           unresolved: state.reconciliationUnresolved,
         });
+      }
+      if (url.pathname === '/private/v1/robinhood/login' && req.method === 'POST') {
+        state.robinhoodLoginCalls.push(body);
+        if (state.robinhoodLoginBehavior === 'AUTHENTICATED') {
+          return send(200, { authenticated: true, detail: 'AUTHENTICATED' });
+        }
+        if (state.robinhoodLoginBehavior === 'NOT_AUTHENTICATED') {
+          return send(200, { authenticated: false, detail: 'AUTHENTICATION_NOT_PROVEN' });
+        }
+        return send(400, { authenticated: false, detail: 'ROBINHOOD_MODE_NOT_ACTIVE' });
       }
       if (url.pathname === '/private/v1/submission-outcome' && req.method === 'GET') {
         const correlationId = url.searchParams.get('correlationId');
@@ -592,6 +604,58 @@ test('reconciliation proxy surfaces an unresolved transition exactly as the core
     closeSubmissionUnknownCount: 0,
     protectionCancelUnknownCount: 0,
   };
+});
+
+// ---- POST /api/robinhood/login -- credential capture through the app -----
+// Thin, credential-blind proxy to the core's /private/v1/robinhood/login.
+// These assert the Node-side forwarding contract only; the core's own
+// proof/never-leak-the-password logic is covered in
+// core/tests/test_robinhood_login_endpoint.py.
+
+test('robinhood login proxies credentials to the core and relays a successful outcome', async () => {
+  fakeCore.state.robinhoodLoginBehavior = 'AUTHENTICATED';
+  fakeCore.state.robinhoodLoginCalls = [];
+  const response = await fetch(`${base}/api/robinhood/login`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'operator', password: 'hunter2', mfaCode: '123456' }),
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.authenticated, true);
+  assert.equal(fakeCore.state.robinhoodLoginCalls.length, 1);
+  assert.deepEqual(fakeCore.state.robinhoodLoginCalls[0], {
+    username: 'operator', password: 'hunter2', mfaCode: '123456',
+  });
+  // The response is never logged/echoed with the password -- only the core's
+  // own authenticated/detail shape comes back.
+  assert.equal('password' in body, false);
+});
+
+test('robinhood login relays a failed-but-well-formed outcome as 200, not an error', async () => {
+  fakeCore.state.robinhoodLoginBehavior = 'NOT_AUTHENTICATED';
+  const response = await fetch(`${base}/api/robinhood/login`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'operator', password: 'wrong' }),
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.authenticated, false);
+  assert.equal(body.detail, 'AUTHENTICATION_NOT_PROVEN');
+});
+
+test('robinhood login requires content-type application/json, matching every other JSON POST route', async () => {
+  const response = await fetch(`${base}/api/robinhood/login`, {
+    method: 'POST', body: JSON.stringify({ username: 'operator', password: 'hunter2' }),
+  });
+  assert.equal(response.status, 415);
+});
+
+test('a bodyless cross-site POST cannot reach the robinhood login route either', async () => {
+  const response = await fetch(`${base}/api/robinhood/login`, {
+    method: 'POST', headers: { origin: 'https://evil.example' },
+  });
+  assert.equal(response.status, 403);
+  assert.equal((await response.json()).code, 'CROSS_ORIGIN_FORBIDDEN');
 });
 
 test('runtime capabilities reflect real manual/app-managed availability, not a stale hardcoded false', async () => {

@@ -7,8 +7,19 @@ export const MANAGEMENT_MODES = Object.freeze([
   'TRADINGVIEW_MANAGED',
 ]);
 
+// Robinhood has no broker-provided paper-trading product at all -- unlike
+// IBKR's real DU... paper accounts, "Robinhood - App-Simulated" places no
+// order with Robinhood and touches no Robinhood account; every quote and
+// fill is fabricated locally by this app (QT_RH_SIMULATED=true, the
+// default). Calling it "Paper" alongside the real TWS/Gateway paper
+// profiles below implied a broker-side sandbox that does not exist for this
+// broker, so the label says "App-Simulated" instead. `environment` stays
+// 'PAPER' (the schema's CHECK constraint only allows PAPER/LIVE, and no real
+// money moves either way), but the *label* is what an operator actually
+// reads.
+const ROBINHOOD_SIM_LABEL = 'Robinhood - App-Simulated (No Broker Paper Account)';
 const PROFILE_SEEDS = Object.freeze([
-  ['robinhood-sim', 'Robinhood - Simulated (Paper)', 'PAPER', 'ROBINHOOD', 8765],
+  ['robinhood-sim', ROBINHOOD_SIM_LABEL, 'PAPER', 'ROBINHOOD', 8765],
   ['paper-tws', 'Paper - TWS', 'PAPER', 'TWS', 7497],
   ['paper-gateway', 'Paper - Gateway', 'PAPER', 'GATEWAY', 4002],
   ['live-tws', 'Live - TWS', 'LIVE', 'TWS', 7496],
@@ -204,6 +215,15 @@ export class OperatorStore {
     if (!columns.some((column) => column.name === 'capital_per_trade_dollars')) {
       this.db.exec(`ALTER TABLE connection_profiles ADD COLUMN capital_per_trade_dollars TEXT`);
     }
+    // One-time label correction for a database seeded before the
+    // "Robinhood - Simulated (Paper)" wording was found to misleadingly
+    // imply a broker-provided paper account. Only touches a row still
+    // carrying that exact original seed text -- an operator who has since
+    // renamed this profile keeps their own name, and this never runs again
+    // once the row no longer matches.
+    this.db.prepare(
+      `UPDATE connection_profiles SET name=? WHERE id='robinhood-sim' AND name='Robinhood - Simulated (Paper)'`
+    ).run(ROBINHOOD_SIM_LABEL);
   }
 
   #seed() {

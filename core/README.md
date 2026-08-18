@@ -79,11 +79,69 @@ are already-persisted TradingView and manual-UI intents from the app processor.
   and a stable code. Keeping `BLOCKED` at HTTP 200 lets the Node adapter
   distinguish a definitive no-order result from an ambiguous transport error.
 
-## Install and run
+## Robinhood
+
+`QT_BROKER_MODE=robinhood` (the default) selects `rh_transport.py` instead of
+the IBKR transport below. Robinhood has **no broker-provided paper-trading
+account** — `QT_RH_SIMULATED=true` (also the default) is a purely local fill
+simulation that never contacts Robinhood at all; only live mode
+(`QT_RH_SIMULATED=false`) ever touches the real API, and it requires the same
+`QT_LIVE_TRADING_CONFIRMED` opt-in as an IBKR live account.
+
+Required environment (Robinhood mode):
+
+```text
+QT_BROKER_MODE=robinhood
+QT_ALLOWED_SYMBOLS=QQQ
+QT_TRADING_CLASS_ALLOWLIST=QQQ
+QT_CORE_TOKEN=<at-least-32-random-bytes>
+```
+
+Robinhood session credentials are normally captured **through the app
+itself** — the dashboard's Settings → "ROBINHOOD SESSION" panel calls
+`POST /private/v1/robinhood/login` with `{username, password, mfaCode}`. The
+password is used for a single `robin_stocks.login()` attempt and is never
+written to disk, logged, or echoed back; only `robin_stocks`' own resulting
+session token is persisted, to `QT_RH_PICKLE_PATH` (defaults to
+`~/.tokens/robinhood.pickle`). `login_with_credentials` on
+`RobinhoodTransport` updates connection state immediately on success, so
+`readiness()`/`GET /healthz` reflect a newly connected session without a
+restart.
+
+For fully headless/unattended restarts, environment-variable credentials
+remain available instead:
+
+```text
+ROBINHOOD_USERNAME=...
+ROBINHOOD_PASSWORD=...
+ROBINHOOD_MFA=...   # a TOTP seed, auto-generates a fresh code via pyotp on each start() attempt
+QT_RH_PICKLE_PATH=~/.tokens/robinhood.pickle
+```
+
+`start()` never infers readiness from an unchecked login call: in live mode,
+an unproven session (no cached pickle and no working credentials) sets
+`blocking_reason=ROBINHOOD_AUTHENTICATION_UNPROVEN` and leaves the transport
+disconnected — `GET /healthz` additionally reports
+`"robinhoodAuthRequired": true` in exactly that case, which is what the
+dashboard uses to prompt for the login panel.
+
+Because Robinhood has no option stop order and no OCO, a stop is *synthetic*:
+nothing is sent to Robinhood at submission time, the trigger is held in
+`broker_protection_orders.trigger_price`, and
+`ExecutionEngine.run_synthetic_stop_supervisor` (part of the same periodic
+sweep as reconciliation) sends a real marketable-limit SELL only once a fresh
+bid breaches it. A filled take-profit does not cancel its paired stop at the
+broker either — the app actively cancels it and requires a confirmed
+cancellation before treating the leg as resolved. See the module docstring in
+`quickytrade_core/protection.py` and `quickytrade_core/rh_transport.py` for
+the full mechanism.
+
+## Install and run (IBKR)
 
 Use Python 3.11 or newer. Obtain and install the official TWS Python API from
 Interactive Brokers after reviewing its license; this project deliberately does
-not bundle or replace it with `ib_insync`.
+not bundle or replace it with `ib_insync`. This section applies when
+`QT_BROKER_MODE` is anything other than `robinhood`.
 
 Required environment:
 

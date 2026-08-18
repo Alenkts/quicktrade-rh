@@ -263,6 +263,11 @@ class ExecutionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.config = CoreConfig(
+            # This fixture and FakeTransport are IBKR-shaped (a DU paper
+            # account, IBKR-style readiness/quote behavior); broker_mode
+            # must be set explicitly since it defaults to "robinhood" -- see
+            # the identical note in test_protection.py's setUp.
+            broker_mode="ibkr",
             ibkr_host="127.0.0.1",
             ibkr_port=7497,
             client_id=71,
@@ -1010,6 +1015,11 @@ class ExecutionTests(unittest.TestCase):
                 "ibkrHost": "127.0.0.1",
                 "ibkrPort": 7497,
                 "strikeSelection": {"metric": "PREMIUM", "lo": "1.00", "hi": "2.50", "candidateCount": 5},
+                # broker_mode="ibkr" in this fixture's setUp -- see the note
+                # there. robinhoodAuthRequired is gated on broker_mode ==
+                # "robinhood" first, so this is False regardless of what the
+                # transport's own blocking_reason says.
+                "robinhoodAuthRequired": False,
             },
             health,
         )

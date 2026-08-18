@@ -149,6 +149,7 @@ class ExecutionEngine:
     def health(self) -> dict[str, Any]:
         """Private readiness summary with no account identifiers or balances."""
         environment = "LIVE" if is_live_account(self.config.selected_account) else "PAPER"
+        transport_blocking_reason = self.transport.readiness().blocking_reason or ""
         # ibkrPort/ibkrHost let the Node/UI layer identify *which* connection
         # profile this core actually corresponds to, so it never marks a
         # different profile on the same environment as ready/unlocked too.
@@ -166,6 +167,17 @@ class ExecutionEngine:
                 "hi": str(self.config.strike_target_hi),
                 "candidateCount": self.config.strike_candidate_count,
             },
+            # Lets the dashboard distinguish "not ready because Robinhood
+            # needs the operator to submit credentials" from every other
+            # blocking reason, without leaking anything more than that one
+            # boolean -- readiness()/blocking_reason may carry more detail,
+            # but only this narrow, safe signal is surfaced here. False for
+            # every non-Robinhood broker_mode and for a session that is
+            # already authenticated.
+            "robinhoodAuthRequired": (
+                self.config.broker_mode == "robinhood"
+                and "ROBINHOOD_AUTHENTICATION_UNPROVEN" in transport_blocking_reason
+            ),
         }
         try:
             self._verify_readiness()
