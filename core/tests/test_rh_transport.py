@@ -59,7 +59,10 @@ class RobinhoodTransportTests(unittest.TestCase):
         )
         self.assertEqual(opt.local_symbol, "SPY   260818C00560000")
         quote = self.transport.quote(opt)
-        self.assertEqual(quote.source, "ROBINHOOD")
+        # This fixture is rh_simulated=True, so the price is app-generated,
+        # not a Robinhood price. The source names that explicitly so a
+        # simulated quote can never be mistaken for broker truth downstream.
+        self.assertEqual(quote.source, "ROBINHOOD_SIMULATED")
         self.assertIsNotNone(quote.bid)
         self.assertIsNotNone(quote.ask)
         self.assertIsNotNone(quote.delta)

@@ -232,6 +232,14 @@ class ProtectionPlacementTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.config = CoreConfig(
+            # These fixtures model IBKR semantics: a DU paper account and a
+            # FakeTransport whose one-cancels-all behaviour is a *broker*
+            # guarantee. broker_mode must therefore be set explicitly -- it
+            # defaults to "robinhood", where OCA does not exist and
+            # ExecutionEngine._broker_guarantees_oca() correctly refuses to
+            # infer a sibling cancellation. See RobinhoodProtectionTests for
+            # the Robinhood-mode expectations.
+            broker_mode="ibkr",
             ibkr_host="127.0.0.1",
             ibkr_port=7497,
             client_id=71,
