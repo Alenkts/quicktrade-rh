@@ -1978,6 +1978,14 @@ async function route(req, res) {
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',
       'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      // No validator (ETag/Last-Modified) is sent above, so without this a
+      // browser is free to serve index.html/app.js from disk cache on a
+      // plain navigation with no revalidation at all -- an edited dashboard
+      // can silently keep showing the previous version until the operator
+      // thinks to hard-refresh. These files are re-read from disk on every
+      // request anyway (no build step), so there is no cost to always
+      // revalidating.
+      'cache-control': 'no-cache',
     });
     res.end(data);
   } catch {

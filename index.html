@@ -92,7 +92,7 @@
       <section class="main-stack">
         <section class="panel trade-desk-panel" aria-labelledby="h-manual-trade-desk">
           <div class="panel-title">
-            <div><h2 class="panel-heading" id="h-manual-trade-desk">MANUAL TRADE DESK</h2><small>Creates a durable, reviewed intent; it never bypasses the shared IBKR controls.</small></div>
+            <div><h2 class="panel-heading" id="h-manual-trade-desk">MANUAL TRADE DESK</h2><small>Creates a durable, reviewed intent; it never bypasses the shared execution-core controls.</small></div>
             <div class="panel-actions"><span class="status-pill blocked" id="manualDeskStatus">NOT READY</span><button class="secondary" id="toggleManualTrade" type="button" aria-expanded="false" aria-controls="manualTradeForm">NEW MANUAL PROPOSAL</button></div>
           </div>
           <p class="manual-desk-summary" id="manualDeskSummary">New entries are blocked until a verified profile and manual-intent service are available.</p>
@@ -110,7 +110,7 @@
               <legend>After entry, this app should</legend>
               <label><input type="radio" name="managementMode" value="DEFAULT" checked disabled> Use this source’s default management policy</label>
               <label><input type="radio" name="managementMode" value="APP_MANAGED" disabled> Let the app manage this trade with the selected policy</label>
-              <label><input type="radio" name="managementMode" value="USER_MANAGED" disabled> Track only; I manage exits in IBKR</label>
+              <label><input type="radio" name="managementMode" value="USER_MANAGED" disabled> Track only; I manage exits at the broker myself</label>
               <label class="management-profile-label">Management profile<select id="manualManagementProfile" class="control" disabled><option>Unavailable</option></select></label>
             </fieldset>
             <div class="trade-preview" id="manualTradePreview" hidden>
@@ -165,7 +165,7 @@
 
         <section class="panel alerts-panel" aria-labelledby="h-alert-activity">
           <div class="panel-title">
-            <div><h2 class="panel-heading" id="h-alert-activity">ALERT ACTIVITY</h2><small>TradingView → durable intent → IBKR</small></div>
+            <div><h2 class="panel-heading" id="h-alert-activity">ALERT ACTIVITY</h2><small>TradingView → durable intent → broker</small></div>
             <button class="secondary" id="refreshAlerts">REFRESH</button>
           </div>
           <div class="alert-filters" aria-label="Alert activity filters">
@@ -225,7 +225,7 @@
               <label>Capital per trade ($)<input id="profileCapitalPerTrade" class="control" inputmode="decimal" placeholder="e.g. 500" disabled></label>
             </div>
             <button class="secondary wide" id="saveProfile" type="button" disabled>SAVE PROFILE (DOES NOT RECONNECT)</button>
-            <p class="field-note"><strong>Host, socket port, and client ID describe the core this profile expects to be talking to — saving them does not move a running core.</strong> The connected core keeps its current host and port until it is restarted from TWS CORE PROCESS below.</p>
+            <p class="field-note"><strong>Host, socket port, and client ID describe the core this profile expects to be talking to — saving them does not move a running core.</strong> The connected core keeps its current host and port until it is restarted from EXECUTION CORE PROCESS below.</p>
             <p class="field-note" id="profileNote">Profile details are unavailable until the execution service responds.</p>
             <p class="field-note">Capital per trade sets contracts = floor(capital ÷ (the option's fresh mid-price × the contract multiplier)) for this profile's manual entries. Leave blank to keep the pre-existing default of one contract. The core additionally clamps this to its own deployment-configured contract ceiling regardless of what this amount implies.</p>
           </div>
