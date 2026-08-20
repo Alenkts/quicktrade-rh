@@ -32,18 +32,27 @@ const PROFILE_SEEDS = Object.freeze([
 
 const PAPER_POLICY = Object.freeze({
   id: 'paper-balanced-v1',
-  version: 1,
-  label: 'Paper balanced 20/40/60',
+  version: 2,
+  label: 'Paper balanced 20/40/60/runner',
   qualification: 'PAPER_EXPERIMENTAL',
   targets: [
-    { id: 'TP1', profitBps: 2000, allocationBps: 5000 },
+    { id: 'TP1', profitBps: 2000, allocationBps: 4000 },
     { id: 'TP2', profitBps: 4000, allocationBps: 2500 },
-    { id: 'TP3', profitBps: 6000, allocationBps: 2500 },
+    { id: 'TP3', profitBps: 6000, allocationBps: 2000 },
+    // TP4 is the "runner" slice: its own limit order sits far out as a
+    // ceiling, but in practice the tightening TRAIL_FRESH_BID transition
+    // below is what actually captures its profit if price stalls before
+    // ever reaching this trigger.
+    { id: 'TP4', profitBps: 10000, allocationBps: 1500 },
   ],
   stop: { lossBps: 2500, coverageBps: 10000 },
   transitions: [
     { after: 'TP1_FILLED', action: 'MOVE_STOP_TO_BREAKEVEN' },
     { after: 'TP2_FILLED', action: 'TRAIL_FRESH_BID', distanceBps: 1500 },
+    // Runner phase: once TP3 fills, only the TP4 runner slice remains --
+    // tighten the trail so the ratchet locks in more of its gain instead of
+    // giving back 15% of a fresh bid the whole way to TP4.
+    { after: 'TP3_FILLED', action: 'TRAIL_FRESH_BID', distanceBps: 800 },
   ],
 });
 
@@ -202,6 +211,7 @@ export class OperatorStore {
     this.#migrateColumns();
     this.#migrateGatewayTypeCheck();
     this.#seed();
+    this.#migrateManagementProfiles();
   }
 
   close() {
@@ -332,6 +342,34 @@ export class OperatorStore {
       managementProfileId: PAPER_POLICY.id,
     });
     this.#insertSetting('management_profiles', [PAPER_POLICY]);
+  }
+
+  // #seed()'s INSERT OR IGNORE only ever populates management_profiles on a
+  // brand-new database -- an already-initialized install keeps whatever
+  // PAPER_POLICY looked like at the time it was first seeded, forever,
+  // otherwise. This additive, version-gated migration lets a bundled
+  // PAPER_POLICY change (e.g. adding a TP4 runner level) actually reach an
+  // existing database: it replaces only the built-in policy's own array
+  // entry (matched by id), and only when the stored copy's version is
+  // strictly older, so an operator's own hand-edited profiles -- and any
+  // other profile they've added -- are left untouched. A trade already open
+  // under the old policy is unaffected either way: its management_policy is
+  // captured onto that correlation_id's own submission row at open time
+  // (see ExecutionEngine.submission_evidence), never re-read live from this
+  // table.
+  #migrateManagementProfiles() {
+    const profiles = this.getSetting('management_profiles');
+    if (!profiles) return;
+    const index = profiles.findIndex((profile) => profile.id === PAPER_POLICY.id);
+    if (index === -1) {
+      this.setSetting('management_profiles', [...profiles, PAPER_POLICY]);
+      return;
+    }
+    const stored = profiles[index];
+    if ((stored.version ?? 0) >= PAPER_POLICY.version) return;
+    const updated = [...profiles];
+    updated[index] = PAPER_POLICY;
+    this.setSetting('management_profiles', updated);
   }
 
   #insertSetting(key, value) {

@@ -58,14 +58,14 @@ test('manual intent snapshots ownership as a durable proposal, retrievable by id
     });
     assert.equal(intent.source, 'MANUAL_UI');
     assert.equal(intent.managementMode, 'APP_MANAGED');
-    assert.equal(intent.managementPolicy.version, 1);
+    assert.equal(intent.managementPolicy.version, 2);
     assert.equal(intent.managementPolicy.targets.reduce((sum, target) => sum + target.allocationBps, 0), 10000);
     assert.equal(intent.status, 'PROPOSAL');
 
     const fetched = store.getManualIntent(intent.id);
     assert.equal(fetched.id, intent.id);
     assert.equal(fetched.managementMode, 'APP_MANAGED');
-    assert.equal(fetched.managementPolicy.version, 1);
+    assert.equal(fetched.managementPolicy.version, 2);
     assert.equal(fetched.payload.symbol, 'QQQ');
   } finally {
     store.close();
