@@ -5,8 +5,8 @@
 It was never ported. `/Users/alensam/Projects/QuickyTrade` (package name
 `odte-desk`) is an earlier, separate repository — not an ancestor commit of
 this one (it has its own empty git history; there is no shared lineage to
-recover). Its `selectOption()` (`server.mjs:31-46`, mirrored independently in
-`app.js` and again in the native `MacDeskModel.swift` /
+recover). Its `selectOption()` (`src/server.mjs:31-46`, mirrored independently in
+`src/ui/app.js` and again in the native `MacDeskModel.swift` /
 `ib_gateway_bridge.py` port) implements a **dynamic, market-data-driven**
 strike search:
 
@@ -21,7 +21,7 @@ strike search:
   premium $1.00–$2.50), preferring candidates inside the range and falling
   back to nearest-overall if none qualify.
 
-This QuickyTrade-gpt core (`core/quickytrade_core/selection.py`) instead
+This QuickyTrade-gpt core (`src/core/quickytrade_core/selection.py`) instead
 implements a **fixed, deterministic** model:
 `choose_chain_and_expiry(target_dte=...)` finds the chain/expiry at an exact
 DTE, then `choose_listed_strike(chain, spot, right, offset=N)` walks a fixed
@@ -34,7 +34,7 @@ and the two paths are **not symmetric today**:
 
 | | TradingView alert | Manual UI |
 |---|---|---|
-| Strike input | `strike_policy: { type: 'ATM_OFFSET', offset }` — a fixed offset the Pine Script alert author hardcodes (`src/tradingview/validation.js:131-134`) | Operator types an exact strike + expiry into the form; the app builds `strike_policy: { type: 'EXACT_LISTED', ... }` (`server.mjs:263-267`) — **no selection algorithm runs at all** |
+| Strike input | `strike_policy: { type: 'ATM_OFFSET', offset }` — a fixed offset the Pine Script alert author hardcodes (`src/tradingview/validation.js:131-134`) | Operator types an exact strike + expiry into the form; the app builds `strike_policy: { type: 'EXACT_LISTED', ... }` (`src/server.mjs:263-267`) — **no selection algorithm runs at all** |
 | Selection logic | `choose_listed_strike` (fixed offset) | None — bypassed entirely |
 
 So today: TradingView has a primitive version of "ATM ± N", manual has no
@@ -45,7 +45,7 @@ shared implementation both paths call identically.
 ## Requirement: one shared selection function, two trigger behaviors
 
 Add a new `strike_policy.type` — `TARGET_RANGE` — implemented **once**, in
-`core/quickytrade_core/selection.py`, and called by both the TradingView
+`src/core/quickytrade_core/selection.py`, and called by both the TradingView
 processor and the manual-entry path through the same core contract
 (`ExecutionEngine._prepare_open`, `engine.py:290`). Do not reimplement the
 metric-scan in Node/JS or duplicate it per surface — that duplication (three
@@ -62,7 +62,7 @@ correctly — no new work is needed there:**
   calls `ibkrAdapter.placeTrade` automatically once the alert is durably
   persisted and claimed — no human in the loop.
 - Manual: the operator must click **Review Trade**, inspect the resolved
-  contract, then click **Submit** (`server.mjs`'s `/api/trade-intents/manual`
+  contract, then click **Submit** (`src/server.mjs`'s `/api/trade-intents/manual`
   → preview → explicit submit step). This already exists in the UI shown in
   the operator dashboard.
 
@@ -126,16 +126,16 @@ to this core's stricter evidence rules):
 ## What should explicitly NOT be ported
 
 The old app also had per-position **sizing** (risk-cap/buying-power-based,
-up to 50 contracts, `app.js:9`) and **scale-out/stop management** (three
-tranches at +25/+50/+100%, stop at −35%, `server.mjs:53`). Do not port these
+up to 50 contracts, `src/ui/app.js:9`) and **scale-out/stop management** (three
+tranches at +25/+50/+100%, stop at −35%, `src/server.mjs:53`). Do not port these
 alongside strike selection:
 
-- `core/quickytrade_core/config.py:69-70` hard-validates
+- `src/core/quickytrade_core/config.py:69-70` hard-validates
   `max_contracts_per_order == 1` — "This release hard-caps option orders at
   exactly one contract." The old app's sizing model directly conflicts with
   this invariant.
 - Automated scale-out/stop management requires the execution/fill/protection
-  ledger, which `docs/IBKR_TRADINGVIEW_IMPLEMENTATION.md`'s "Deliberate
+  ledger, which `docs/TRADINGVIEW_IMPLEMENTATION.md`'s "Deliberate
   deferrals" section already lists as not yet built. Wiring old-app TP/stop
   logic on top of that gap would silently violate "automated closes ... are
   not implemented or unlockable" (`README.md`).
@@ -161,7 +161,7 @@ treat it as out of scope here.
 
 ## Test coverage to add
 
-Mirroring the existing pattern (`core/tests/test_execution.py` already
+Mirroring the existing pattern (`src/core/tests/test_execution.py` already
 covers listed-strike selection and marketable-limit construction):
 
 - Candidate in range selected; no candidate in range falls back to

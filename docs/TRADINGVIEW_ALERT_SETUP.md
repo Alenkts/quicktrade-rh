@@ -2,7 +2,7 @@
 
 > **Scope & Execution Check:** Webhook alerts sent to QuickyTrade are authenticated,
 > validated, deduplicated, and durably stored in SQLite. When running with
-> `QT_TRADING_MODE=paper_tws` and ownership set to `APP_MANAGED` (`APP_MANAGEMENT_EXECUTION_AVAILABLE = true` in `server.mjs`),
+> `QT_TRADING_MODE=core_execution` and ownership set to `APP_MANAGED` (`APP_MANAGEMENT_EXECUTION_AVAILABLE = true` in `src/server.mjs`),
 > valid TradingView alerts automatically flow to the core engine for paper execution.
 > In `capture_only` mode, alerts are recorded to the SQLite timeline for inspection without submitting orders.
 
@@ -20,7 +20,7 @@ The service binds two loopback listeners. The dashboard/private API uses
 `127.0.0.1:4173`; the restricted TradingView listener uses
 `127.0.0.1:4180`. Point an operator-managed HTTPS reverse proxy or ngrok tunnel
 only at port `4180`. That listener rejects `/api` and dashboard routes. Never
-publish port `4173`, the IBKR socket, or the private core.
+publish port `4173`, the broker connection, or the private core.
 
 To expose the ingress for TradingView's cloud alert servers to actually reach
 (TradingView cannot call `127.0.0.1` on your machine), tunnel just that port:
@@ -45,9 +45,9 @@ testing, or a correctly authenticated alert can still be rejected:
   rejected ticker returns `SYMBOL_NOT_ALLOWED`. Example:
   `export QT_ALLOWED_TICKERS='QQQ,SPY,IWM,TSLA'`. Note this is the *webhook's*
   allowlist on the Node side — the Python core has its own, separate
-  `QT_ALLOWED_SYMBOLS` (in `core/.env`) that gates what it will actually
-  submit to IBKR for manual trades. Keep both in sync if you want the same
-  ticker usable end-to-end.
+  `QT_ALLOWED_SYMBOLS` (in `src/core/.env`) that gates what it will actually
+  submit to the broker for manual trades. Keep both in sync if you want the
+  same ticker usable end-to-end.
 - `QT_ALLOWED_STRATEGIES` — comma-separated `strategy_id` values. **Left
   unset (the default), every strategy_id is allowed** — this is "empty means
   unrestricted," not "empty means reject all." Only set it if you want to
@@ -188,8 +188,8 @@ curl -i http://127.0.0.1:4180/webhooks/tradingview \
 A `202` with `"accepted": true` means it worked. Open the dashboard at
 `http://127.0.0.1:4173` — the new alert should appear in the TradingView
 Alert Activity table with a correlation ID matching the response. That
-confirms authentication, validation, and durable capture; in `paper_tws` mode,
-the trade intent will proceed into the app pipeline.
+confirms authentication, validation, and durable capture; in `core_execution`
+mode, the trade intent will proceed into the app pipeline.
 
 ## 5. Response meaning
 

@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="TradingView alert capture, Robinhood execution, and lifecycle tracking.">
+  <title>QuickyTrade · Broker Control Center</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="console">
+    <!-- Fixed icon rail. Nav dots are deliberately monochrome: everywhere else
+         in this console a colored dot is a status signal (green core, green
+         READY, red BLOCK), so decorative color here would invent a second,
+         meaningless status vocabulary. A rail dot takes color only when its
+         page has something real to report -- see renderNavSignals(). -->
+    <nav class="nav-rail" aria-label="Console sections">
+      <div class="nav-logo" aria-hidden="true">Q</div>
+      <button class="nav-item is-active" type="button" data-page="overview" aria-current="page">
+        <span class="nav-dot"></span><span class="nav-label">OVERVIEW</span>
+      </button>
+      <button class="nav-item" type="button" data-page="positions">
+        <span class="nav-dot"></span><span class="nav-label">POSITIONS</span>
+      </button>
+      <button class="nav-item" type="button" data-page="alerts">
+        <span class="nav-dot"></span><span class="nav-label">ALERTS</span>
+      </button>
+      <button class="nav-item" type="button" data-page="diagnostics">
+        <span class="nav-dot" id="navDotDiagnostics"></span><span class="nav-label">DIAGNOSTICS</span>
+      </button>
+      <button class="nav-item" type="button" data-page="settings">
+        <span class="nav-dot"></span><span class="nav-label">SETTINGS</span>
+      </button>
+      <div class="nav-spacer"></div>
+      <span class="nav-core-dot" id="navCoreDot" title="Execution core"></span>
+    </nav>
+
+    <div class="console-main">
+      <header class="console-header">
+        <h1 class="console-title" id="pageTitle">OVERVIEW</h1>
+        <span class="mode-badge" id="environmentBadge">PAPER · LOCKED</span>
+        <span class="console-spacer"></span>
+        <div class="header-fact"><small>ACCOUNT</small><strong id="accountStatus">Unavailable</strong></div>
+        <div class="header-fact"><small>LAST VERIFIED</small><strong id="lastUpdate">—</strong></div>
+        <button class="secondary" id="refreshDashboard" type="button" title="Force an immediate re-poll of the execution core and runtime status">REFRESH</button>
+      </header>
+
+      <div class="console-content">
+        <section class="safety-banner" id="safetyBanner" role="status" aria-live="polite">
+          <strong>CAPTURE-ONLY SAFETY MODE</strong>
+          <span>Alerts can be authenticated and recorded; no broker order can be placed in this mode.</span>
+        </section>
+
+        <section class="panel operator-errors-panel" id="operatorErrorsPanel" aria-labelledby="h-action-failures" hidden>
+          <div class="panel-title">
+            <h2 class="panel-heading" id="h-action-failures">ACTION FAILURES</h2>
+            <button class="secondary" id="clearOperatorErrors" type="button">CLEAR ALL</button>
+          </div>
+          <ul class="operator-errors" id="operatorErrors" role="alert" aria-live="assertive"></ul>
+        </section>
+
+        <!-- ============================ OVERVIEW ============================ -->
+        <div class="page" id="page-overview">
+          <section class="execution-bar" aria-label="Execution control">
+            <span class="execution-bar-dot" id="executionBarDot" aria-hidden="true"></span>
+            <span class="status-pill" id="executionControlPill">CHECKING</span>
+            <label class="execution-bar-account">
+              <span class="visually-hidden">Robinhood account</span>
+              <select id="accountSelect" class="control" disabled><option>Loading accounts…</option></select>
+            </label>
+            <span class="execution-bar-detail" id="coreProcessState">Unavailable</span>
+            <div class="execution-bar-actions">
+              <!-- One primary toggle rather than separate START and STOP: the
+                   two are mutually exclusive, so only one is ever the real
+                   action. Its label follows the core's actual state. -->
+              <button class="secondary" id="toggleCoreProcess" type="button">START</button>
+              <button class="secondary" id="restartCoreProcess" type="button">RESTART</button>
+            </div>
+            <details class="execution-bar-more">
+              <summary>Details</summary>
+              <div class="execution-bar-more-body">
+                <dl class="facts compact-facts">
+                  <div><dt>PID</dt><dd id="coreProcessPid">Unavailable</dd></div>
+                  <div><dt>Started</dt><dd id="coreProcessStarted">Unavailable</dd></div>
+                </dl>
+                <p class="field-note" id="accountNote">Account list is unavailable until the execution core is connected.</p>
+                <pre class="core-process-log" id="coreProcessLog"></pre>
+                <p class="field-note">Spawns <code>python3 -m quickytrade_core</code> from this app so a dead core can be recovered without a second terminal. Editing <code>.env</code> or <code>core/.env</code> only takes effect on the next start/restart.</p>
+              </div>
+            </details>
+          </section>
+
+          <div class="stat-grid">
+            <div class="stat-card"><div class="stat-label">BROKER CORE</div><div class="stat-value" id="coreStatus">UNAVAILABLE</div></div>
+            <div class="stat-card"><div class="stat-label">WEBHOOK</div><div class="stat-value" id="webhookStatus">CHECKING</div></div>
+            <div class="stat-card"><div class="stat-label">EXECUTION</div><div class="stat-value" id="executionStatus">CAPTURE ONLY</div></div>
+            <div class="stat-card"><div class="stat-label">APP REALIZED P&amp;L · TODAY</div><div class="stat-value" id="dailyPnlStatus">Unavailable</div></div>
+          </div>
+
+          <section class="clear-banner" id="allClearBanner" aria-live="polite" hidden>
+            <span class="clear-banner-tag" id="allClearTag">ALL CLEAR</span>
+            <span class="clear-banner-text" id="allClearText">No active risks, no unacknowledged notices, no reconciliation blocks.</span>
+            <span class="console-spacer"></span>
+            <button class="link-button" type="button" data-page="diagnostics">VIEW DIAGNOSTICS →</button>
+          </section>
+
+          <div id="activePositionsSlot"></div>
+        </div>
+
+        <!-- ============================ POSITIONS =========================== -->
+        <div class="page" id="page-positions" hidden>
+          <div id="activePositionsSlotPositions"></div>
+
+          <section class="panel panel--dark closed-trades-panel" aria-labelledby="h-closed-positions-today">
+            <div class="panel-title"><div><h2 class="panel-heading" id="h-closed-positions-today">CLOSED POSITIONS — TODAY</h2><small>Read-only broker-confirmed positions closed during the New York market day.</small></div><button class="secondary" id="refreshClosedTrades" type="button">REFRESH</button></div>
+            <div class="positions-status-row" aria-live="polite">
+              <span class="status-pill" id="closedPositionsStatusPill">CHECKING</span>
+              <span id="closedPositionsStatusNote">Waiting for broker-confirmed closed-position data.</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>SYMBOL</th><th>ACCOUNT</th><th>QTY CLOSED</th><th>REALIZED P&amp;L</th><th>COMMISSION</th><th>CLOSED AT</th><th>SOURCE</th><th>OUTCOME</th><th>CORRELATION</th></tr></thead>
+                <tbody id="closedTradeRows"><tr><td colspan="9" class="empty-cell">Closed position tracking is unavailable.</td></tr></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="panel trade-desk-panel" aria-labelledby="h-manual-trade-desk" hidden>
+            <div class="panel-title">
+              <div><h2 class="panel-heading" id="h-manual-trade-desk">MANUAL TRADE DESK</h2><small>Creates a durable, reviewed intent; it never bypasses the shared execution-core controls.</small></div>
+              <div class="panel-actions"><span class="status-pill blocked" id="manualDeskStatus">NOT READY</span><button class="secondary" id="toggleManualTrade" type="button" aria-expanded="false" aria-controls="manualTradeForm">NEW MANUAL PROPOSAL</button></div>
+            </div>
+            <p class="manual-desk-summary" id="manualDeskSummary">New entries are blocked until a verified profile and manual-intent service are available.</p>
+            <form id="manualTradeForm" class="trade-form" hidden>
+              <div class="form-grid trade-fields">
+                <label>Symbol<input id="manualSymbol" class="control" maxlength="10" autocomplete="off" placeholder="SPY" required disabled></label>
+                <label>Strike selection<select id="manualStrikeSelection" class="control" disabled><option value="EXACT">Exact strike</option><option value="TARGET_RANGE">Target range (0DTE auto-select)</option></select></label>
+                <label id="manualExpiryField">Expiry<input id="manualExpiry" class="control" type="date" required disabled></label>
+                <label id="manualStrikeField">Strike<input id="manualStrike" class="control" inputmode="decimal" placeholder="e.g. 625" required disabled></label>
+                <label>Right<select id="manualRight" class="control" disabled><option value="CALL">Call</option><option value="PUT">Put</option></select></label>
+                <label>Quantity<span class="control static" title="Computed by the core from this profile's capital-per-trade amount divided by the option's live mid-price, capped by the core's configured contract ceiling.">Computed after preview</span></label>
+                <label>Entry policy<span class="control static">Fresh-quote marketable limit</span></label>
+              </div>
+              <fieldset class="management-choice">
+                <legend>After entry, this app should</legend>
+                <label><input type="radio" name="managementMode" value="DEFAULT" checked disabled> Use this source’s default management policy</label>
+                <label><input type="radio" name="managementMode" value="APP_MANAGED" disabled> Let the app manage this trade with the selected policy</label>
+                <label><input type="radio" name="managementMode" value="USER_MANAGED" disabled> Track only; I manage exits at the broker myself</label>
+                <label class="management-profile-label">Management profile<select id="manualManagementProfile" class="control" disabled><option>Unavailable</option></select></label>
+              </fieldset>
+              <div class="trade-preview" id="manualTradePreview" hidden>
+                <p class="eyebrow">RESOLVED CONTRACT</p>
+                <dl class="facts">
+                  <div><dt>Contract</dt><dd id="previewLocalSymbol">Unavailable</dd></div>
+                  <div><dt>Account</dt><dd id="previewAccount">Unavailable</dd></div>
+                  <div><dt>Action</dt><dd id="previewAction">Unavailable</dd></div>
+                  <div><dt>Quantity</dt><dd id="previewQuantity">Unavailable</dd></div>
+                  <div><dt>Order</dt><dd id="previewOrder">Unavailable</dd></div>
+                  <div><dt>Submission</dt><dd id="previewSubmission">Not submitted</dd></div>
+                </dl>
+              </div>
+              <div class="form-actions">
+                <p id="manualDeskNote">Waiting for an eligible Paper profile and the manual-intent API.</p>
+                <div class="form-actions-buttons">
+                  <button class="primary" id="reviewManualTrade" type="submit" disabled>REVIEW TRADE</button>
+                  <button class="primary" id="submitManualTrade" type="button" hidden disabled>SUBMIT</button>
+                </div>
+              </div>
+            </form>
+          </section>
+        </div>
+
+        <!-- ============================= ALERTS ============================= -->
+        <div class="page" id="page-alerts" hidden>
+          <section class="panel panel--dark alerts-panel" aria-labelledby="h-alert-activity">
+            <div class="panel-title">
+              <div><h2 class="panel-heading" id="h-alert-activity">ALERT ACTIVITY</h2><small>TradingView → durable intent → broker</small></div>
+              <button class="secondary" id="refreshAlerts">REFRESH</button>
+            </div>
+            <div class="alert-filters" aria-label="Alert activity filters">
+              <label>State<select id="alertStateFilter" class="control"><option value="ALL">All states</option><option value="ATTENTION">Needs attention</option><option value="READY">Received</option><option value="PROCESSING">Processing</option><option value="SUBMITTED">Submitted</option><option value="BLOCKED">Blocked</option><option value="FAILED">Failed</option><option value="EXPIRED">Expired in queue</option><option value="SUBMISSION_UNKNOWN">Submission unknown</option></select></label>
+              <label>Symbol<input id="alertSymbolFilter" class="control" autocomplete="off" placeholder="SPY"></label>
+              <label>Trading day (New York)<input id="alertDateFilter" class="control" type="date" disabled title="Alert Activity is intentionally limited to today's New York market date."></label>
+              <button class="secondary" id="clearAlertFilters" type="button">CLEAR FILTERS</button>
+              <span class="alert-result-count" id="alertResultCount">Loading alerts…</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>RECEIVED</th><th>ALERT</th><th>SIGNAL</th><th>STRATEGY</th><th>STATE</th><th>CORRELATION</th><th></th></tr></thead>
+                <tbody id="alertRows"><tr><td colspan="7" class="empty-cell">No TradingView alerts captured yet.</td></tr></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="panel detail-panel" aria-labelledby="h-order-lifecycle">
+            <div class="panel-title">
+              <div><h2 class="panel-heading" id="h-order-lifecycle">ORDER LIFECYCLE</h2><small id="selectedCorrelation">Select an alert</small></div>
+              <span class="status-pill" id="selectedStatus">NO SELECTION</span>
+            </div>
+            <div class="detail-empty" id="detailEmpty">
+              <strong>SELECT AN ALERT</strong>
+              <span>Inspect validation, queueing, broker submission, and recovery events.</span>
+            </div>
+            <div class="detail-content" id="detailContent" hidden>
+              <div class="summary-grid" id="alertSummary"></div>
+              <ol class="timeline" id="alertTimeline"></ol>
+              <div class="unknown-warning" id="unknownWarning" hidden>
+                <strong>DO NOT RESEND</strong>
+                <span>The broker outcome is unknown. Verify the order reference at the broker and reconcile before any retry.</span>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- ========================== DIAGNOSTICS =========================== -->
+        <div class="page" id="page-diagnostics" hidden>
+          <div class="diagnostics-grid">
+            <section class="panel readiness-card" aria-labelledby="h-readiness">
+              <div class="panel-title"><h2 class="panel-heading" id="h-readiness">READINESS</h2><span id="readinessCount">0 / 4</span></div>
+              <ul class="check-list" id="readinessList"></ul>
+            </section>
+
+            <section class="panel attention-card" aria-labelledby="h-attention">
+              <div class="panel-title">
+                <h2 class="panel-heading" id="h-attention">ATTENTION</h2>
+                <span class="attention-summary" aria-live="polite">
+                  <span class="attention-risk-count" id="attentionRiskCount">CHECKING RISKS</span>
+                  <span class="attention-notice-count" id="attentionNoticeCount">0 NOTICES</span>
+                </span>
+              </div>
+              <div class="attention-actions">
+                <button class="text-button" id="clearResolvedAttention" type="button" title="Acknowledges historical blocked or failed signal notices on this device. It does not delete alert history or hide active broker and position risks.">ACKNOWLEDGE NOTICES</button>
+                <button class="text-button text-button--warn" id="dismissReviewedRisks" type="button" title="Mark reviewed active risks as dismissed on this device. They remain in Alert Activity history and reappear if their status changes.">DISMISS OLD RISKS</button>
+              </div>
+              <div class="attention-list" id="attentionList">
+                <p class="empty-note">Checking broker and position risk evidence.</p>
+              </div>
+            </section>
+          </div>
+
+          <section class="panel reconciliation-card" aria-labelledby="h-why-is-this-blocked" title="Reflects GET /api/reconciliation -- an unresolved submission, protection, or management-transition outcome globally blocks new opens until it is reconciled.">
+            <div class="panel-title"><h2 class="panel-heading" id="h-why-is-this-blocked">WHY IS THIS BLOCKED?</h2><span class="status-pill" id="reconciliationPill">CHECKING</span></div>
+            <ul class="check-list" id="reconciliationList"></ul>
+          </section>
+
+          <section class="panel ingress-card" aria-labelledby="h-tradingview-ingress" hidden>
+            <div class="panel-title"><h2 class="panel-heading" id="h-tradingview-ingress">TRADINGVIEW INGRESS</h2><span class="status-pill" id="ingressPill">CHECKING</span></div>
+            <div class="panel-body">
+              <p class="eyebrow">LOCAL ENDPOINT</p>
+              <code id="webhookEndpoint">http://127.0.0.1:4180/webhooks/tradingview</code>
+              <button class="secondary" id="copyEndpoint">COPY ENDPOINT</button>
+              <dl class="facts">
+                <div><dt>Authentication</dt><dd id="authStatus">Unavailable</dd></div>
+                <div><dt>Durable ledger</dt><dd id="ledgerStatus">Checking</dd></div>
+                <div><dt>Public edge</dt><dd>Operator-managed TLS required</dd></div>
+                <div><dt>Broker</dt><dd id="brokerType">Robinhood</dd></div>
+              </dl>
+            </div>
+          </section>
+        </div>
+
+        <!-- ============================ SETTINGS ============================ -->
+        <div class="page" id="page-settings" hidden>
+          <div class="settings-layout">
+            <nav class="settings-tabs" aria-label="Settings sections">
+              <button class="settings-tab is-active" type="button" data-tab="profile">CONNECTION PROFILE</button>
+              <button class="settings-tab" type="button" data-tab="robinhood">ROBINHOOD SESSION</button>
+              <button class="settings-tab" type="button" data-tab="strike">STRIKE SELECTION</button>
+              <button class="settings-tab" type="button" data-tab="management">TRADE MANAGEMENT</button>
+              <button class="settings-tab" type="button" data-tab="scope">SCOPE &amp; LIMITS</button>
+            </nav>
+
+            <div class="settings-pane">
+              <section class="settings-section" id="tab-profile">
+                <div class="settings-section-title"><h2>BROKER CONNECTION PROFILE</h2><span class="status-pill" id="profilePill">LOADING</span></div>
+                <label class="field-label" for="profileSelect">Named profile</label>
+                <select id="profileSelect" class="control" disabled><option>Loading profiles…</option></select>
+                <div class="environment-row"><strong id="profileEnvironment">PAPER</strong><span id="profileLockStatus">LOCKED</span></div>
+                <div class="form-grid compact">
+                  <label>Verified account<input id="profileAccount" class="control" readonly value="Unavailable"></label>
+                  <label>Capital per trade ($)<input id="profileCapitalPerTrade" class="control" inputmode="decimal" placeholder="e.g. 500" disabled></label>
+                </div>
+                <button class="secondary wide" id="saveProfile" type="button" disabled>SAVE PROFILE</button>
+                <p class="field-note" id="profileNote">Profile details are unavailable until the execution service responds.</p>
+                <p class="field-note">Capital per trade sets contracts = floor(capital ÷ (the option's fresh mid-price × the contract multiplier)) for this profile's manual entries. Leave blank to keep the pre-existing default of one contract. The core additionally clamps this to its own deployment-configured contract ceiling regardless of what this amount implies.</p>
+              </section>
+
+              <section class="settings-section" id="tab-robinhood" hidden>
+                <div class="settings-section-title"><h2>ROBINHOOD SESSION (TOKEN CAPTURE)</h2><span class="status-pill" id="robinhoodSessionPill">UNKNOWN</span></div>
+                <p class="field-note"><strong>Robinhood has no broker-provided paper-trading account.</strong> "App-Simulated" mode fabricates fills locally and never contacts Robinhood at all; connecting an authenticated session here is required for a live Robinhood connection and live quotes.</p>
+                <p class="field-note" id="robinhoodSessionNote">Robinhood session status is unavailable until the execution core responds.</p>
+
+                <div class="session-active-card" id="robinhoodActiveCard" hidden>
+                  <div class="session-active-meta">
+                    <div><span class="muted-label">Account:</span> <strong id="robinhoodAccountMask">—</strong></div>
+                    <div><span class="muted-label">Token Cache:</span> <code>~/.tokens/robinhood.pickle</code></div>
+                  </div>
+                  <div class="session-active-actions">
+                    <button class="secondary danger-text" id="robinhoodLogout" type="button">DISCONNECT / CLEAR SESSION</button>
+                  </div>
+                </div>
+
+                <div class="interactive-login-card" id="robinhoodInteractiveCard">
+                  <div class="interactive-login-header">
+                    <div>
+                      <strong>⚡ Automated Interactive Login (Recommended)</strong>
+                      <p class="field-note">Opens a dedicated login window. When you log in, your session is intercepted, saved to <code>~/.tokens/robinhood.pickle</code>, and connected automatically (matching <code>ai-trade-bot</code>).</p>
+                    </div>
+                  </div>
+                  <div class="interactive-login-actions" id="rhLauncherActions">
+                    <button class="primary wide interactive-launch-btn" id="robinhoodLaunchLogin" type="button">🚀 LAUNCH ROBINHOOD LOGIN WINDOW</button>
+                  </div>
+                  <div class="interactive-login-active" id="rhLauncherActive" hidden>
+                    <div class="active-status-text">
+                      <strong id="rhLauncherStatusTitle">⏳ Login Window Active</strong>
+                      <span id="rhLauncherStatusNote" class="field-note">Enter your credentials &amp; approve MFA in the browser window...</span>
+                    </div>
+                    <button class="secondary compact-btn" id="robinhoodCancelLogin" type="button">CANCEL</button>
+                  </div>
+                </div>
+
+                <details class="token-helper-details">
+                  <summary>📋 Manual Token Paste &amp; DevTools Snippet (Alternative)</summary>
+                  <div class="helper-content">
+                    <div class="token-capture-box" id="robinhoodTokenBox">
+                      <label for="robinhoodTokenInput" class="field-label">OAuth2 Token / Response JSON / cURL</label>
+                      <textarea id="robinhoodTokenInput" class="control code-input" rows="3" placeholder='Paste intercepted Robinhood token JSON, Bearer token, cURL command, or { "access_token": "..." } here'></textarea>
+                      <div class="button-row">
+                        <button class="primary" id="robinhoodTokenSubmit" type="button">SAVE &amp; CONNECT TOKEN</button>
+                        <button class="secondary" id="robinhoodPasteClip" type="button">PASTE CLIPBOARD</button>
+                      </div>
+                    </div>
+
+                    <div class="sub-helper">
+                      <p class="helper-heading">Method 1: 1-Click Auto Extractor (Console)</p>
+                      <ol class="step-list">
+                        <li>Log into <a href="https://robinhood.com" target="_blank" rel="noopener noreferrer">robinhood.com</a> in your browser.</li>
+                        <li>Press <kbd>F12</kbd> (or <kbd>Cmd+Option+I</kbd>), switch to the <strong>Console</strong> tab, paste the snippet below, and press Enter:</li>
+                      </ol>
+                      <div class="snippet-wrapper">
+                        <pre class="code-snippet" id="rhSnippetCode">(() => {
+  let done = false;
+  function save(token, src) {
+    if (done || !token || typeof token !== 'string') return;
+    let t = token.trim().replace(/^Bearer\s+/i, '');
+    if (t.length &lt; 15) return;
+    done = true;
+    const pl = { access_token: t, token_type: 'Bearer' };
+    navigator.clipboard.writeText(JSON.stringify(pl)).then(() => {
+      alert("✅ Robinhood token captured (" + src + ") and copied to clipboard! Return to QuickTrade and click 'PASTE CLIPBOARD'.");
+    }).catch(() => {
+      prompt("✅ Robinhood token captured! Copy below:", JSON.stringify(pl));
+    });
+  }
+
+  // 1. Scan storage
+  for (const s of [localStorage, sessionStorage]) {
+    try {
+      for (let i = 0; i &lt; s.length; i++) {
+        const k = s.key(i);
+        const v = s.getItem(k);
+        if (!v) continue;
+        if (v.includes('Bearer ') || v.includes('access_token')) {
+          try {
+            const p = JSON.parse(v);
+            const tok = p.access_token || p.token || p.oauth?.access_token;
+            if (tok) { save(tok, 'Storage: ' + k); return; }
+          } catch(e) {
+            const m = v.match(/Bearer\s+([a-zA-Z0-9_\-\.]+)/i);
+            if (m) { save(m[1], 'Storage: ' + k); return; }
+          }
+        }
+      }
+    } catch(e){}
+  }
+
+  // 2. Hook fetch & XHR to intercept live Authorization headers
+  const origFetch = window.fetch;
+  window.fetch = async function(...args) {
+    try {
+      const h = args[1]?.headers;
+      let a = h ? (typeof h.get === 'function' ? (h.get('authorization') || h.get('Authorization')) : (h['authorization'] || h['Authorization'])) : null;
+      if (a) save(a, 'Live Fetch');
+    } catch(e){}
+    return origFetch.apply(this, args);
+  };
+  const origSet = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function(h, v) {
+    if (h &amp;&amp; h.toLowerCase() === 'authorization') save(v, 'Live XHR');
+    return origSet.apply(this, arguments);
+  };
+
+  // 3. Trigger probe request
+  fetch('https://bonfire.robinhood.com/user/', { credentials: 'include' }).catch(() => {});
+  if (!done) {
+    alert("🔍 Interceptor installed! Click anywhere on robinhood.com (e.g. Portfolio, Account, or Watchlist) and your token will be copied automatically.");
+  }
+})();</pre>
+                        <button class="secondary compact-btn" id="copyRhSnippet" type="button">COPY SNIPPET</button>
+                      </div>
+
+                      <p class="helper-heading">Method 2: Direct 5-Second Copy from Network Tab</p>
+                      <ol class="step-list">
+                        <li>On <a href="https://robinhood.com" target="_blank" rel="noopener noreferrer">robinhood.com</a>, press <kbd>F12</kbd> (or <kbd>Cmd+Option+I</kbd>) and click the <strong>Network</strong> tab.</li>
+                        <li>Filter by <code>Fetch/XHR</code> and click any request (e.g. <code>user/</code>, <code>portfolio/</code>, <code>accounts/</code>).</li>
+                        <li>Under <strong>Headers</strong> &rarr; <strong>Request Headers</strong>, find <code>authorization: Bearer &lt;TOKEN&gt;</code> (or right-click the request &rarr; <strong>Copy</strong> &rarr; <strong>Copy as cURL</strong>).</li>
+                        <li>Paste directly into the text box above and click <strong>SAVE &amp; CONNECT TOKEN</strong>!</li>
+                      </ol>
+                    </div>
+                  </div>
+                </details>
+
+                <details class="token-helper-details legacy-creds-details">
+                  <summary>⚙️ Legacy Direct Credential Login (Fallback)</summary>
+                  <div class="form-grid compact">
+                    <label>Username<input id="robinhoodUsername" class="control" autocomplete="username" placeholder="Robinhood username or email"></label>
+                    <label>Password<input id="robinhoodPassword" class="control" type="password" autocomplete="current-password" placeholder="Robinhood password"></label>
+                    <label>MFA code<input id="robinhoodMfaCode" class="control" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code"></label>
+                  </div>
+                  <button class="secondary wide" id="robinhoodLogin" type="button">CONNECT WITH CREDENTIALS</button>
+                </details>
+
+                <p class="field-note">Saved directly to <code>~/.tokens/robinhood.pickle</code> (or <code>QT_RH_PICKLE_PATH</code>) using Python's standard serialization, matching the <code>ai-trade-bot</code> session architecture.</p>
+              </section>
+
+              <section class="settings-section" id="tab-strike" hidden>
+                <div class="settings-section-title"><h2>STRIKE SELECTION (0DTE)</h2><span class="status-pill" id="strikeSelectionPill">UNAVAILABLE</span></div>
+                <!-- Exactly one of these three algorithms is ever active -- the
+                     core enforces strike_target_metric as a single enum field,
+                     never independent toggles, so radio inputs (mutually
+                     exclusive by construction) are the correct control, not a
+                     set of independent checkboxes. Live: takes effect on the
+                     core's very next order, no restart. -->
+                <fieldset class="strike-metric-choice">
+                  <legend class="field-label">Metric</legend>
+                  <label><input type="radio" name="strikeMetricChoice" id="strikeMetricPremium" value="PREMIUM" disabled> Premium <span class="field-note strike-metric-detail">scan listed strikes near ATM, pick the one whose fresh mid-price lands closest to the configured $ range</span></label>
+                  <label><input type="radio" name="strikeMetricChoice" id="strikeMetricDelta" value="DELTA" disabled> Delta <span class="field-note strike-metric-detail">same scan, ranked by |delta| against the configured 0-1 range</span></label>
+                  <label><input type="radio" name="strikeMetricChoice" id="strikeMetricListedOffset" value="LISTED_OFFSET" disabled> ITM / ATM / OTM <span class="field-note strike-metric-detail">skip the scan; take one fixed listed strike by rank, no quote needed to choose it</span></label>
+                </fieldset>
+
+                <div id="strikeRankPicker" class="strike-rank-picker" hidden>
+                  <span class="field-label">Listed-strike rank</span>
+                  <div class="strike-rank-options" role="radiogroup" aria-label="Listed-strike rank">
+                    <label><input type="radio" name="strikeRankChoice" value="-3" disabled> ITM 3</label>
+                    <label><input type="radio" name="strikeRankChoice" value="-2" disabled> ITM 2</label>
+                    <label><input type="radio" name="strikeRankChoice" value="-1" disabled> ITM 1</label>
+                    <label><input type="radio" name="strikeRankChoice" value="0" disabled> ATM</label>
+                    <label><input type="radio" name="strikeRankChoice" value="1" disabled> OTM 1</label>
+                    <label><input type="radio" name="strikeRankChoice" value="2" disabled> OTM 2</label>
+                    <label><input type="radio" name="strikeRankChoice" value="3" disabled> OTM 3</label>
+                  </div>
+                </div>
+
+                <dl class="facts" id="strikeRangeFacts">
+                  <div id="strikeRangeRow"><dt>Target range</dt><dd id="strikeRange">Unavailable</dd></div>
+                  <div id="strikeCandidateCountRow"><dt>Candidate strikes</dt><dd id="strikeCandidateCount">Unavailable</dd></div>
+                </dl>
+
+                <!-- Live, operator-editable option-spread risk limits -- unlike
+                     the $ range/delta range/candidate count above, these ARE
+                     live-editable with no core restart (an explicit product
+                     decision; see engine.py's set_strike_selection docstring
+                     for the safety tradeoff this makes). A wide-open value
+                     here weakens real order-price protection, so treat this
+                     the same as the metric/rank picker: change it deliberately,
+                     not as a default-open control. -->
+                <fieldset class="strike-metric-choice strike-spread-limits">
+                  <legend class="field-label">Max option spread (risk limit)</legend>
+                  <label>Absolute ($)<input type="number" id="strikeMaxSpreadDollars" class="control" step="0.01" min="0.01" disabled></label>
+                  <label>Relative (%)<input type="number" id="strikeMaxSpreadPercent" class="control" step="1" min="1" disabled></label>
+                  <p class="field-note">An order blocks with <code>OPTION_SPREAD_LIMIT_EXCEEDED</code> whenever the option's bid/ask spread exceeds <em>either</em> limit. Widening this lets a worse real price through — narrow it back down once you're done testing.</p>
+                </fieldset>
+
+                <fieldset class="strike-metric-choice strike-spread-limits">
+                  <legend class="field-label">Max per-contract premium (risk limit)</legend>
+                  <label>Cap ($)<input type="number" id="strikeMaxPremiumDollars" class="control" step="1" min="1" disabled></label>
+                  <p class="field-note">An order blocks with <code>PREMIUM_LIMIT_EXCEEDED</code> whenever the one-contract marketable limit price (per share × the contract multiplier, typically 100) exceeds this. Widening this lets a more expensive contract through — narrow it back down once you're done testing.</p>
+                </fieldset>
+
+                <div class="form-actions">
+                  <p id="strikeSelectionNote">Strike selection is unavailable until the execution core responds.</p>
+                  <button class="primary" id="saveStrikeSelection" type="button" disabled>APPLY</button>
+                </div>
+                <p class="field-note">Live: applies on the core's next TARGET_RANGE resolution / spread check / premium check for both manual "Target range (0DTE auto-select)" entries and TradingView alerts, no core restart. Survives a core restart too -- the dashboard re-applies your last choice automatically if the core ever comes back on its <code>QT_STRIKE_TARGET_METRIC</code>/<code>QT_MAX_OPTION_SPREAD_DOLLARS</code>/<code>QT_MAX_OPTION_SPREAD_PERCENT</code>/<code>QT_MAX_CONTRACT_PREMIUM_DOLLARS</code> env defaults. The $ range, delta range, and candidate-strike count themselves stay read-only via <code>QT_STRIKE_TARGET_LO</code>/<code>HI</code>/<code>QT_STRIKE_CANDIDATE_COUNT</code> in <code>core/.env</code> — restart required for those.</p>
+              </section>
+
+              <section class="settings-section" id="tab-management" hidden>
+                <div class="settings-section-title"><div><h2>TRADE MANAGEMENT DEFAULTS</h2><small>Manual and TradingView may default differently; every trade can override this choice before submission.</small></div><button class="secondary" id="saveManagementDefaults" type="button" disabled>SAVE DEFAULTS</button></div>
+                <div class="management-settings">
+                  <label>Manual default<select id="manualDefaultMode" class="control" disabled><option value="APP_MANAGED">App managed</option><option value="USER_MANAGED">Track only</option></select></label>
+                  <label>TradingView default<select id="tradingviewDefaultMode" class="control" disabled><option value="APP_MANAGED">App managed</option><option value="USER_MANAGED">Track only</option><option value="TRADINGVIEW_MANAGED">TradingView-managed exits</option></select></label>
+                  <label>Autosend (manual)<span class="autosend-row"><input type="checkbox" id="manualAutosend" disabled> Submit immediately after a successful preview</span></label>
+                  <p class="field-note" id="managementSettingsNote">Defaults are unavailable until the trade-management service responds.</p>
+                </div>
+              </section>
+
+              <section class="settings-section" id="tab-scope" hidden>
+                <div class="settings-section-title"><h2>SUPPORTED SCOPE</h2><span class="status-pill">LONG PREMIUM ONLY</span></div>
+                <div class="scope-grid">
+                  <div><strong>APP-MANAGED</strong><span>Creates and maintains the configured protection only after acknowledged, reconciled app-owned fills.</span></div>
+                  <div><strong>TRACK ONLY</strong><span>Records intent, order and fill lifecycle. It does not create, cancel or modify exits.</span></div>
+                  <div><strong>STILL BLOCKED</strong><span>Market orders, short premium, external-position modification, retries after unknown submission.</span></div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </div>
+
+        <!-- Active Positions lives in exactly one place in the DOM and is moved
+             between the Overview and Positions pages on navigation. Rendering it
+             twice would duplicate every id app.js binds to. -->
+        <template id="activePositionsTemplate"></template>
+        <section class="panel panel--dark active-trades-panel" id="activeTradesPanel" aria-labelledby="h-active-positions">
+          <div class="panel-title"><div><h2 class="panel-heading" id="h-active-positions">ACTIVE POSITIONS</h2><small>Broker-confirmed fills only. Only app-owned positions may be closed here.</small></div><button class="secondary" id="refreshActiveTrades" type="button">REFRESH</button></div>
+          <div class="positions-status-row" id="positionsStatusRow" aria-live="polite">
+            <span class="status-pill" id="positionsStatusPill">CHECKING</span>
+            <span id="positionsStatusNote">Waiting for the first broker-confirmed positions read.</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>SYMBOL</th><th>ACCOUNT</th><th>QTY OPEN</th><th>ENTRY AVG</th><th>REALIZED P&amp;L</th><th>UNREALIZED P&amp;L</th><th>PROTECTION</th><th>LIFECYCLE</th><th>AS OF</th><th>ACTIONS</th></tr></thead>
+              <tbody id="activeTradeRows"><tr><td colspan="10" class="empty-cell">Active position tracking is unavailable.</td></tr></tbody>
+            </table>
+          </div>
+          <div class="allocation-grid" id="allocationGrid" aria-live="polite"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="flattenConfirmDialog" class="flatten-dialog" aria-labelledby="h-confirm-flatten">
+    <div class="panel-title">
+      <h2 class="panel-heading" id="h-confirm-flatten">CONFIRM FLATTEN</h2>
+      <button class="text-button" id="closeFlattenDialog" type="button">CLOSE ✕</button>
+    </div>
+    <div class="settings-body">
+      <p class="field-note dialog-environment" id="flattenEnvironment">ENVIRONMENT: UNVERIFIED</p>
+      <p class="field-note" id="flattenSummary">Unavailable</p>
+      <p class="field-note flatten-warning"><strong>This cancels every working protection leg on this position, then sells the entire verified remaining quantity as one reduce-only order. This cannot be undone.</strong></p>
+      <label class="field-label" for="flattenConfirmInput">Type FLATTEN to confirm</label>
+      <input id="flattenConfirmInput" class="control" autocomplete="off" placeholder="FLATTEN">
+      <div class="form-actions-buttons">
+        <button class="secondary" id="cancelFlatten" type="button">CANCEL</button>
+        <button class="primary danger" id="confirmFlatten" type="button" disabled>FLATTEN POSITION</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="partialCloseConfirmDialog" class="flatten-dialog" aria-labelledby="h-confirm-partial-close">
+    <div class="panel-title">
+      <h2 class="panel-heading" id="h-confirm-partial-close">CONFIRM PARTIAL CLOSE</h2>
+      <button class="text-button" id="closePartialDialog" type="button">CLOSE ✕</button>
+    </div>
+    <div class="settings-body">
+      <p class="field-note dialog-environment" id="partialCloseEnvironment">ENVIRONMENT: UNVERIFIED</p>
+      <p class="field-note" id="partialCloseSummary">Unavailable</p>
+      <p class="field-note flatten-warning"><strong>This submits a reduce-only sell for the requested quantity. Fills cannot be undone.</strong></p>
+      <div class="form-actions-buttons">
+        <button class="secondary" id="cancelPartialClose" type="button">CANCEL</button>
+        <button class="primary danger" id="confirmPartialClose" type="button">CONFIRM PARTIAL CLOSE</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="dismissConfirmDialog" class="flatten-dialog" aria-labelledby="h-confirm-dismiss">
+    <div class="panel-title">
+      <h2 class="panel-heading" id="h-confirm-dismiss">CONFIRM DISMISS</h2>
+      <button class="text-button" id="closeDismissDialog" type="button">CLOSE ✕</button>
+    </div>
+    <div class="settings-body">
+      <p class="field-note" id="dismissSummary">Unavailable</p>
+      <p class="field-note flatten-warning">The alert remains in Alert Activity history and will reappear here if its status changes.</p>
+      <div class="form-actions-buttons">
+        <button class="secondary" id="cancelDismiss" type="button">CANCEL</button>
+        <button class="primary" id="confirmDismiss" type="button">DISMISS RISK</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

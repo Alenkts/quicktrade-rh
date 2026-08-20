@@ -56,7 +56,7 @@ after implementation.
 ## Verification
 
 Map implementation and tests to the requirement IDs in
-`docs/IBKR_TRADINGVIEW_IMPLEMENTATION.md`. At minimum, test authentication,
+`docs/TRADINGVIEW_IMPLEMENTATION.md`. At minimum, test authentication,
 schema/timestamp checks, durable deduplication, changed-payload conflicts,
 async acknowledgement, broker rejection, unknown submission, restart, and UI
 timeline rendering. Paper validation is required before any live enablement.

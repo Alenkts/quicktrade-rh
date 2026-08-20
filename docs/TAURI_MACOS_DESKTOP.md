@@ -1,12 +1,20 @@
 # Tauri v2 macOS desktop shell
 
-QuickyTrade's macOS desktop application runs via a lightweight Tauri v2 shell around the local Node service (~5–10 MB binary, ~40–60 MB RAM). It is the sole desktop shell — the earlier Electron shell has been retired.
+> **Status: currently unavailable.** The `src-tauri/` project (Rust shell,
+> icons, packaging config) was removed from the working tree during the
+> `src/` restructuring and `desktop:dev`/`desktop:package:mac` are no longer
+> in `package.json`. This document is kept as a reference for what the
+> shell did and how to rebuild it, not as a description of a working
+> feature. QuickyTrade currently runs as a browser-accessed local web app
+> only (`npm start`, then open `http://127.0.0.1:4173`).
+
+QuickyTrade's macOS desktop application ran via a lightweight Tauri v2 shell around the local Node service (~5–10 MB binary, ~40–60 MB RAM). It was the sole desktop shell — the earlier Electron shell had been retired.
 
 ## Security boundary
 
 The shell loads only loopback origins (`http://127.0.0.1:4173`). The renderer runs in macOS `WKWebView` with isolated context and strict CSP rules. It cannot access arbitrary IPC, node APIs, or the local filesystem directly. External navigation, webviews, and permission requests are blocked.
 
-The Tauri shell never opens an IBKR socket connection itself. The local Node service (`server.mjs`) and Python official core (`core/quickytrade_core`) remain the sole authorities for intent persistence, contract verification, and order placement.
+The Tauri shell never opens an IBKR socket connection itself. The local Node service (`src/server.mjs`) and Python official core (`src/core/quickytrade_core`) remain the sole authorities for intent persistence, contract verification, and order placement.
 
 ## Prerequisites
 

@@ -2,10 +2,10 @@ import globals from "globals";
 
 export default [
   {
-    ignores: ["dist/**", "node_modules/**", "NativeApps/**", "core/**", "src-tauri/target/**", "src-tauri/gen/**"],
+    ignores: ["dist/**", "node_modules/**", "data/**", "src/core/**"],
   },
   {
-    files: ["server.mjs", "src/**/*.js"],
+    files: ["src/server.mjs", "src/tradingview/**/*.js", "src/operator/**/*.js"],
     languageOptions: {
       ecmaVersion: "latest",
       sourceType: "module",
@@ -17,23 +17,11 @@ export default [
     },
   },
   {
-    files: ["app.js"],
+    files: ["src/ui/app.js"],
     languageOptions: {
       ecmaVersion: "latest",
       sourceType: "script",
       globals: globals.browser,
-    },
-    rules: {
-      "no-unused-vars": "warn",
-      "no-undef": "error",
-    },
-  },
-  {
-    files: ["test/**/*.js"],
-    languageOptions: {
-      ecmaVersion: "latest",
-      sourceType: "module",
-      globals: { ...globals.node, ...globals.mocha },
     },
     rules: {
       "no-unused-vars": "warn",

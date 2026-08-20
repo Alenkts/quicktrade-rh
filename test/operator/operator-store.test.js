@@ -3,14 +3,15 @@ import test from 'node:test';
 
 import { OperatorStore } from '../../src/operator/store.js';
 
-test('seeds distinct Paper and Live profiles without treating ports as readiness', () => {
+test('seeds distinct Paper and Live Robinhood profiles without treating ports as readiness', () => {
   const store = new OperatorStore(':memory:');
   try {
     const profiles = store.listProfiles();
-    assert.equal(profiles.length, 5);
+    assert.equal(profiles.length, 2);
     assert.equal(profiles.find((profile) => profile.id === 'robinhood-sim').port, 8765);
-    assert.equal(profiles.find((profile) => profile.id === 'paper-tws').port, 7497);
-    assert.equal(profiles.find((profile) => profile.id === 'live-gateway').port, 4001);
+    assert.equal(profiles.find((profile) => profile.id === 'robinhood-sim').environment, 'PAPER');
+    assert.equal(profiles.find((profile) => profile.id === 'robinhood-live').port, 8765);
+    assert.equal(profiles.find((profile) => profile.id === 'robinhood-live').environment, 'LIVE');
     assert.equal(profiles.every((profile) => profile.ready === false), true);
     assert.equal(profiles.every((profile) => profile.liveUnlocked === false), true);
   } finally {
@@ -44,7 +45,7 @@ test('manual intent snapshots ownership as a durable proposal, retrievable by id
   const store = new OperatorStore(':memory:');
   try {
     const intent = store.createManualIntent({
-      profileId: 'paper-tws',
+      profileId: 'robinhood-sim',
       symbol: 'QQQ',
       strikeSelection: 'EXACT',
       expiry: '20260718',
@@ -75,7 +76,7 @@ test('manual intents cannot delegate exits to TradingView', () => {
   const store = new OperatorStore(':memory:');
   try {
     assert.throws(() => store.createManualIntent({
-      profileId: 'paper-tws',
+      profileId: 'robinhood-sim',
       symbol: 'QQQ',
       strikeSelection: 'EXACT',
       expiry: '20260718',
@@ -156,7 +157,7 @@ test('manual intent supports TARGET_RANGE strike selection without an expiry/str
   const store = new OperatorStore(':memory:');
   try {
     const intent = store.createManualIntent({
-      profileId: 'paper-tws',
+      profileId: 'robinhood-sim',
       symbol: 'QQQ',
       strikeSelection: 'TARGET_RANGE',
       right: 'C',
@@ -170,7 +171,7 @@ test('manual intent supports TARGET_RANGE strike selection without an expiry/str
     assert.equal(Object.hasOwn(intent.payload, 'strike'), false);
 
     assert.throws(() => store.createManualIntent({
-      profileId: 'paper-tws',
+      profileId: 'robinhood-sim',
       symbol: 'QQQ',
       strikeSelection: 'TARGET_RANGE',
       expiry: '20260718',
@@ -182,7 +183,7 @@ test('manual intent supports TARGET_RANGE strike selection without an expiry/str
     }), /expiry must not be present/);
 
     assert.throws(() => store.createManualIntent({
-      profileId: 'paper-tws',
+      profileId: 'robinhood-sim',
       symbol: 'QQQ',
       strikeSelection: 'TARGET_RANGE',
       strike: 600,
@@ -194,7 +195,7 @@ test('manual intent supports TARGET_RANGE strike selection without an expiry/str
     }), /strike must not be present/);
 
     assert.throws(() => store.createManualIntent({
-      profileId: 'paper-tws',
+      profileId: 'robinhood-sim',
       symbol: 'QQQ',
       strikeSelection: 'BOGUS',
       right: 'C',
@@ -226,12 +227,12 @@ test('a fresh database defaults the selected profile to Robinhood, this app\'s d
 test('an operator\'s own profile selection is never overridden by re-seeding', () => {
   const store = new OperatorStore(':memory:');
   try {
-    store.updateProfile('paper-tws', { host: '127.0.0.1', port: 7497, clientId: 71, selected: true });
+    store.updateProfile('robinhood-sim', { host: '127.0.0.1', port: 7497, clientId: 71, selected: true });
     // #seed()'s default-selection fallback only fires when nothing is
     // selected at all -- re-running it (e.g. a second OperatorStore
     // construction against the same file) must never silently move an
     // operator's already-made choice back to the fresh-install default.
-    assert.equal(store.getSelectedProfile().id, 'paper-tws');
+    assert.equal(store.getSelectedProfile().id, 'robinhood-sim');
   } finally {
     store.close();
   }
@@ -250,11 +251,11 @@ test('seeded connection profiles have no capital-per-trade configured by default
 test('updateProfile persists a valid capital-per-trade amount as a canonical decimal string', () => {
   const store = new OperatorStore(':memory:');
   try {
-    const updated = store.updateProfile('paper-tws', {
+    const updated = store.updateProfile('robinhood-sim', {
       host: '127.0.0.1', port: 7497, clientId: 17, selected: true, capitalPerTradeDollars: 500,
     });
     assert.equal(updated.capitalPerTradeDollars, '500');
-    assert.equal(store.getProfile('paper-tws').capitalPerTradeDollars, '500');
+    assert.equal(store.getProfile('robinhood-sim').capitalPerTradeDollars, '500');
   } finally {
     store.close();
   }
@@ -264,12 +265,12 @@ test('updateProfile rejects a negative, zero, non-numeric, or absurdly large cap
   const store = new OperatorStore(':memory:');
   try {
     for (const bad of [-100, 0, 'not-a-number', 100_000_000, NaN, Infinity]) {
-      assert.throws(() => store.updateProfile('paper-tws', {
+      assert.throws(() => store.updateProfile('robinhood-sim', {
         host: '127.0.0.1', port: 7497, clientId: 17, selected: false, capitalPerTradeDollars: bad,
       }), /capitalPerTradeDollars must be a positive number/, `expected ${bad} to be rejected`);
     }
     // None of the rejected attempts partially applied.
-    assert.equal(store.getProfile('paper-tws').capitalPerTradeDollars, null);
+    assert.equal(store.getProfile('robinhood-sim').capitalPerTradeDollars, null);
   } finally {
     store.close();
   }
@@ -278,10 +279,10 @@ test('updateProfile rejects a negative, zero, non-numeric, or absurdly large cap
 test('updateProfile without capitalPerTradeDollars leaves a previously configured value untouched', () => {
   const store = new OperatorStore(':memory:');
   try {
-    store.updateProfile('paper-tws', { host: '127.0.0.1', port: 7497, clientId: 17, selected: true, capitalPerTradeDollars: 750 });
+    store.updateProfile('robinhood-sim', { host: '127.0.0.1', port: 7497, clientId: 17, selected: true, capitalPerTradeDollars: 750 });
     // Switching the selected profile (the app's activateProfile flow) omits
     // the key entirely -- must not reset the value set above.
-    const reselected = store.updateProfile('paper-tws', { host: '127.0.0.1', port: 7497, clientId: 17, selected: true });
+    const reselected = store.updateProfile('robinhood-sim', { host: '127.0.0.1', port: 7497, clientId: 17, selected: true });
     assert.equal(reselected.capitalPerTradeDollars, '750');
   } finally {
     store.close();
@@ -291,8 +292,8 @@ test('updateProfile without capitalPerTradeDollars leaves a previously configure
 test('updateProfile with capitalPerTradeDollars set to null explicitly clears a previously configured value', () => {
   const store = new OperatorStore(':memory:');
   try {
-    store.updateProfile('paper-tws', { host: '127.0.0.1', port: 7497, clientId: 17, selected: true, capitalPerTradeDollars: 750 });
-    const cleared = store.updateProfile('paper-tws', { host: '127.0.0.1', port: 7497, clientId: 17, selected: true, capitalPerTradeDollars: null });
+    store.updateProfile('robinhood-sim', { host: '127.0.0.1', port: 7497, clientId: 17, selected: true, capitalPerTradeDollars: 750 });
+    const cleared = store.updateProfile('robinhood-sim', { host: '127.0.0.1', port: 7497, clientId: 17, selected: true, capitalPerTradeDollars: null });
     assert.equal(cleared.capitalPerTradeDollars, null);
   } finally {
     store.close();
@@ -303,7 +304,7 @@ test('manual intent quantity is optional now that the core computes it from capi
   const store = new OperatorStore(':memory:');
   try {
     const intent = store.createManualIntent({
-      profileId: 'paper-tws',
+      profileId: 'robinhood-sim',
       symbol: 'QQQ',
       strikeSelection: 'EXACT',
       expiry: '20260718',
@@ -316,7 +317,7 @@ test('manual intent quantity is optional now that the core computes it from capi
     assert.equal(Object.hasOwn(intent.payload, 'quantity'), false);
 
     assert.throws(() => store.createManualIntent({
-      profileId: 'paper-tws',
+      profileId: 'robinhood-sim',
       symbol: 'QQQ',
       strikeSelection: 'EXACT',
       expiry: '20260718',

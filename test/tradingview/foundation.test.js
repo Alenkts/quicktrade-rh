@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import {
   DedupeConflictError,
-  IbkrAlertProcessor,
+  AlertProcessor,
   SubmissionUnknownError,
   TradingViewStore,
   TradingViewWebhookIngress,
@@ -346,9 +346,9 @@ test('capture-only receipt remains permanently ineligible after restart and mode
     store.close();
 
     store = new TradingViewStore(databasePath, { clock: () => NOW });
-    const processor = new IbkrAlertProcessor({
+    const processor = new AlertProcessor({
       store,
-      ibkrAdapter: { async placeTrade() { brokerCalls += 1; return { status: 'SUBMITTED', brokerOrderId: '1' }; } },
+      brokerAdapter: { async placeTrade() { brokerCalls += 1; return { status: 'SUBMITTED', brokerOrderId: '1' }; } },
     });
     assert.equal(store.findNextReady('tradingview'), null);
     assert.equal(await processor.processNext(), null);
@@ -373,9 +373,9 @@ test('direct processing cannot bypass capture-only execution quarantine', async 
       headers: { authorization: `Bearer ${SECRET}` },
       rawBody: body({ alert_id: 'direct-capture-bypass' }),
     });
-    const processor = new IbkrAlertProcessor({
+    const processor = new AlertProcessor({
       store,
-      ibkrAdapter: { async placeTrade() { brokerCalls += 1; return { status: 'SUBMITTED', brokerOrderId: '1' }; } },
+      brokerAdapter: { async placeTrade() { brokerCalls += 1; return { status: 'SUBMITTED', brokerOrderId: '1' }; } },
     });
     const result = await processor.processIntent(accepted.body.intent_id);
     assert.equal(result.status, 'READY');
@@ -548,7 +548,7 @@ test('ingress only acknowledges READY; adapter invocation is asynchronous and pr
       { statusCode: 202, status: 'READY', calls: 0 },
     );
 
-    const processor = new IbkrAlertProcessor({ store, ibkrAdapter: adapter });
+    const processor = new AlertProcessor({ store, brokerAdapter: adapter });
     const processing = processor.processNext();
     assert.equal(adapterCalls, 1);
     const inFlight = store.getAlertStatus('tradingview', 'async-1');
@@ -569,9 +569,9 @@ test('successful IBKR result is tracked in status and timeline', async () => {
       headers: { authorization: `Bearer ${SECRET}` },
       rawBody: body({ alert_id: 'success-1' }),
     });
-    const processor = new IbkrAlertProcessor({
+    const processor = new AlertProcessor({
       store,
-      ibkrAdapter: { placeTrade: async () => ({ status: 'SUBMITTED', brokerOrderId: 'IBKR-42' }) },
+      brokerAdapter: { placeTrade: async () => ({ status: 'SUBMITTED', brokerOrderId: 'IBKR-42' }) },
     });
     await processor.processNext();
     const status = store.getAlertStatus('tradingview', 'success-1');
@@ -595,9 +595,9 @@ test('blocked IBKR result is terminal and is never auto-retried', async () => {
       headers: { authorization: `Bearer ${SECRET}` },
       rawBody: body({ alert_id: 'blocked-1' }),
     });
-    const processor = new IbkrAlertProcessor({
+    const processor = new AlertProcessor({
       store,
-      ibkrAdapter: {
+      brokerAdapter: {
         placeTrade: async () => {
           calls += 1;
           return { status: 'BLOCKED', code: 'RISK_LIMIT' };
@@ -621,9 +621,9 @@ test('ambiguous adapter failure becomes SUBMISSION_UNKNOWN and is never auto-ret
       headers: { authorization: `Bearer ${SECRET}` },
       rawBody: body({ alert_id: 'unknown-1' }),
     });
-    const processor = new IbkrAlertProcessor({
+    const processor = new AlertProcessor({
       store,
-      ibkrAdapter: {
+      brokerAdapter: {
         placeTrade: async () => {
           calls += 1;
           throw new SubmissionUnknownError('timeout account=DU123 token=supersecret');
@@ -658,9 +658,9 @@ test('resolveSubmissionUnknown resolves an ambiguous submission to SUBMITTED onc
       headers: { authorization: `Bearer ${SECRET}` },
       rawBody: body({ alert_id: 'resolve-filled-1' }),
     });
-    const processor = new IbkrAlertProcessor({
+    const processor = new AlertProcessor({
       store,
-      ibkrAdapter: { placeTrade: async () => { throw new SubmissionUnknownError('timeout'); } },
+      brokerAdapter: { placeTrade: async () => { throw new SubmissionUnknownError('timeout'); } },
     });
     await processor.processNext();
     const [risk] = store.listSubmissionUnknownAlerts();
@@ -685,9 +685,9 @@ test('resolveSubmissionUnknown resolves an ambiguous submission to FAILED once t
       headers: { authorization: `Bearer ${SECRET}` },
       rawBody: body({ alert_id: 'resolve-no-fill-1' }),
     });
-    const processor = new IbkrAlertProcessor({
+    const processor = new AlertProcessor({
       store,
-      ibkrAdapter: { placeTrade: async () => { throw new SubmissionUnknownError('timeout'); } },
+      brokerAdapter: { placeTrade: async () => { throw new SubmissionUnknownError('timeout'); } },
     });
     await processor.processNext();
     const [risk] = store.listSubmissionUnknownAlerts();

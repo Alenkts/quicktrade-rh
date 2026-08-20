@@ -9,8 +9,7 @@ data/
 *.sqlite-wal
 __pycache__/
 .pytest_cache/
-src-tauri/target/
-graphify-out/
+.ruff_cache/
 .DS_Store
 # core/.env's QT_CORE_STATE_DB uses an unexpanded literal '~'; some code paths
 # resolve it relative to core/ cwd instead of the real home dir, producing

@@ -1,7 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { DedupeConflictError } from './errors.js';
-import { redact } from './redaction.js';
+import { DedupeConflictError, redact } from './webhook.js';
 
 const SCHEMA = `
 PRAGMA foreign_keys = ON;
@@ -43,7 +42,7 @@ CREATE TABLE IF NOT EXISTS orders (
   attempt_number INTEGER NOT NULL CHECK (attempt_number = 1),
   idempotency_key TEXT NOT NULL UNIQUE,
   status TEXT NOT NULL CHECK (status IN ('SUBMITTING','SUBMITTED','BLOCKED','FAILED','SUBMISSION_UNKNOWN')),
-  broker TEXT NOT NULL CHECK (broker IN ('IBKR', 'ROBINHOOD')),
+  broker TEXT NOT NULL CHECK (broker = 'ROBINHOOD'),
   broker_order_id TEXT,
   error_code TEXT,
   created_at TEXT NOT NULL,
@@ -341,7 +340,7 @@ export class TradingViewStore {
       this.#event(intentId, 'ALERT_READY', {
         duplicate: false,
         execution_eligible: executionEligible,
-        receipt_mode: executionEligible ? 'paper_tws' : 'capture_only',
+        receipt_mode: executionEligible ? 'core_execution' : 'capture_only',
         management_mode: managementMode,
         management_policy_id: managementPolicyId,
       }, now);

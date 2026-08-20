@@ -7,23 +7,27 @@ export const MANAGEMENT_MODES = Object.freeze([
   'TRADINGVIEW_MANAGED',
 ]);
 
-// Robinhood has no broker-provided paper-trading product at all -- unlike
-// IBKR's real DU... paper accounts, "Robinhood - App-Simulated" places no
-// order with Robinhood and touches no Robinhood account; every quote and
-// fill is fabricated locally by this app (QT_RH_SIMULATED=true, the
-// default). Calling it "Paper" alongside the real TWS/Gateway paper
-// profiles below implied a broker-side sandbox that does not exist for this
-// broker, so the label says "App-Simulated" instead. `environment` stays
-// 'PAPER' (the schema's CHECK constraint only allows PAPER/LIVE, and no real
-// money moves either way), but the *label* is what an operator actually
-// reads.
+// Robinhood has no broker-provided paper-trading product at all: "Robinhood -
+// App-Simulated" places no order with Robinhood and touches no Robinhood
+// account; every quote and fill is fabricated locally by this app
+// (QT_RH_SIMULATED=true, the default). Calling it plain "Paper" implied a
+// broker-side sandbox that does not exist for this broker, so the label says
+// "App-Simulated" instead. `environment` stays 'PAPER' (the schema's CHECK
+// constraint only allows PAPER/LIVE, and no real money moves either way),
+// but the *label* is what an operator actually reads.
 const ROBINHOOD_SIM_LABEL = 'Robinhood - App-Simulated (No Broker Paper Account)';
+// The core decides PAPER vs LIVE from its own QT_RH_SIMULATED, and a profile
+// is only usable when its environment matches what the core actually reports
+// (see overlayProfile in server.mjs). Seeding only the PAPER row meant an
+// operator who enabled live execution got a permanently LOCKED console with no
+// selectable profile -- the environments could never match. Both rows exist so
+// the dropdown can follow the core either way; selecting one stays an explicit
+// operator action, and live execution is still gated entirely by the core's
+// own allowlist and confirmation phrase, never by picking this row.
+const ROBINHOOD_LIVE_LABEL = 'Robinhood - Live (Real Money)';
 const PROFILE_SEEDS = Object.freeze([
   ['robinhood-sim', ROBINHOOD_SIM_LABEL, 'PAPER', 'ROBINHOOD', 8765],
-  ['paper-tws', 'Paper - TWS', 'PAPER', 'TWS', 7497],
-  ['paper-gateway', 'Paper - Gateway', 'PAPER', 'GATEWAY', 4002],
-  ['live-tws', 'Live - TWS', 'LIVE', 'TWS', 7496],
-  ['live-gateway', 'Live - Gateway', 'LIVE', 'GATEWAY', 4001],
+  ['robinhood-live', ROBINHOOD_LIVE_LABEL, 'LIVE', 'ROBINHOOD', 8765],
 ]);
 
 const PAPER_POLICY = Object.freeze({
@@ -52,7 +56,7 @@ CREATE TABLE IF NOT EXISTS connection_profiles (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   environment TEXT NOT NULL CHECK(environment IN ('PAPER','LIVE')),
-  gateway_type TEXT NOT NULL CHECK(gateway_type IN ('TWS','GATEWAY','ROBINHOOD')),
+  gateway_type TEXT NOT NULL CHECK(gateway_type = 'ROBINHOOD'),
   host TEXT NOT NULL,
   port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
   client_id INTEGER NOT NULL CHECK(client_id BETWEEN 0 AND 2147483647),
@@ -185,7 +189,7 @@ function validateTransitions(transitions, targets) {
 
 /**
  * SQLite store for Operator configurations:
- * connection profiles (TWS/Gateway), management policies (TP ladders/stops/transitions),
+ * connection profiles (Robinhood), management policies (TP ladders/stops/transitions),
  * manual trade proposals, and audit logs of blocked operator actions.
  */
 export class OperatorStore {
@@ -196,6 +200,7 @@ export class OperatorStore {
     this.db = new DatabaseSync(path);
     this.db.exec(SCHEMA);
     this.#migrateColumns();
+    this.#migrateGatewayTypeCheck();
     this.#seed();
   }
 
@@ -224,6 +229,79 @@ export class OperatorStore {
     this.db.prepare(
       `UPDATE connection_profiles SET name=? WHERE id='robinhood-sim' AND name='Robinhood - Simulated (Paper)'`
     ).run(ROBINHOOD_SIM_LABEL);
+    // Robinhood is now the only supported broker/connection profile -- an
+    // existing database from before this change may still carry the four
+    // TWS/Gateway paper+live profile rows this app used to seed. Drop them
+    // outright rather than leaving stale, never-connectable rows an operator
+    // could still select in the dashboard. If one of them was the selected
+    // profile, #seed() below re-selects robinhood-sim since nothing will be
+    // selected afterward. Guarded: a manual_trade_intents row still
+    // referencing one of these profiles (foreign_keys=ON) blocks the delete
+    // rather than orphaning history -- fail open and leave the stale profile
+    // in place rather than crash startup over it.
+    try {
+      this.db.exec(`DELETE FROM connection_profiles WHERE gateway_type != 'ROBINHOOD'`);
+    } catch {
+      // Left in place; see comment above.
+    }
+  }
+
+  // A database created before Robinhood became this app's only broker still
+  // carries the IBKR-era `CHECK(gateway_type IN ('TWS','GATEWAY'))`, and
+  // `CREATE TABLE IF NOT EXISTS` never rewrites a constraint on a table that
+  // already exists. #seed()'s `INSERT OR IGNORE` of the ROBINHOOD profile then
+  // violates that stale CHECK and is *silently swallowed by the OR IGNORE* --
+  // leaving connection_profiles permanently empty, the dashboard showing
+  // "Profiles unavailable", and execution stuck at LOCKED with no error
+  // anywhere to explain why. SQLite cannot ALTER a CHECK, so rebuild the table.
+  #migrateGatewayTypeCheck() {
+    const table = this.db.prepare(
+      `SELECT sql FROM sqlite_master WHERE type='table' AND name='connection_profiles'`
+    ).get();
+    if (!table || String(table.sql).includes("'ROBINHOOD'")) return;
+
+    // manual_trade_intents.profile_id REFERENCES connection_profiles(id), so
+    // the drop/rename below has to run with enforcement off or the FK blocks
+    // it. Only ROBINHOOD rows are carried over -- the TWS/GATEWAY rows this
+    // constraint used to permit are exactly what #migrateColumns() already
+    // deletes, and they are not connectable by any code path that remains.
+    this.db.exec('PRAGMA foreign_keys=OFF');
+    try {
+      this.db.exec('BEGIN');
+      this.db.exec(`
+        CREATE TABLE connection_profiles__rebuilt (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          environment TEXT NOT NULL CHECK(environment IN ('PAPER','LIVE')),
+          gateway_type TEXT NOT NULL CHECK(gateway_type = 'ROBINHOOD'),
+          host TEXT NOT NULL,
+          port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+          client_id INTEGER NOT NULL CHECK(client_id BETWEEN 0 AND 2147483647),
+          account_mask TEXT,
+          selected INTEGER NOT NULL DEFAULT 0 CHECK(selected IN (0,1)),
+          capital_per_trade_dollars TEXT,
+          updated_at TEXT NOT NULL
+        )
+      `);
+      this.db.exec(`
+        INSERT INTO connection_profiles__rebuilt
+          (id,name,environment,gateway_type,host,port,client_id,account_mask,selected,capital_per_trade_dollars,updated_at)
+        SELECT id,name,environment,gateway_type,host,port,client_id,account_mask,selected,capital_per_trade_dollars,updated_at
+        FROM connection_profiles WHERE gateway_type='ROBINHOOD'
+      `);
+      this.db.exec('DROP TABLE connection_profiles');
+      this.db.exec('ALTER TABLE connection_profiles__rebuilt RENAME TO connection_profiles');
+      this.db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS one_selected_connection_profile
+          ON connection_profiles(selected) WHERE selected = 1
+      `);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* nothing to roll back */ }
+      throw error;
+    } finally {
+      this.db.exec('PRAGMA foreign_keys=ON');
+    }
   }
 
   #seed() {
@@ -237,13 +315,10 @@ export class OperatorStore {
       insert.run(id, name, environment, type, '127.0.0.1', port, 17, timestamp);
     }
     const selected = this.db.prepare('SELECT id FROM connection_profiles WHERE selected=1').get();
-    // Robinhood is this app's default broker (CoreConfig.broker_mode
-    // defaults to "robinhood", not IBKR -- see config.py and README.md's
-    // opening line). A fresh install's dashboard defaulting to an IBKR
-    // profile here contradicted that on first launch, showing IBKR
-    // host/port/client-ID fields before the operator ever touched the
-    // dropdown. Only fires when nothing is selected at all (a genuinely
-    // fresh database) -- never overrides an operator's own later choice.
+    // Robinhood is this app's only broker (see config.py and README.md's
+    // opening line). Only fires when nothing is selected at all (a
+    // genuinely fresh database, or one that just had its stale non-Robinhood
+    // rows dropped above) -- never overrides an operator's own later choice.
     if (!selected) this.db.prepare("UPDATE connection_profiles SET selected=1 WHERE id='robinhood-sim'").run();
     this.#insertSetting('management_defaults', {
       manualMode: 'APP_MANAGED',
@@ -322,9 +397,18 @@ export class OperatorStore {
   }
 
   updateProfile(id, options) {
-    const { host, port, clientId, selected = false } = options;
+    const { selected = false } = options;
     const existing = this.getProfile(id);
     if (!existing) return null;
+    // host/port/clientId are meaningless for Robinhood (this app's only
+    // broker/gateway_type) and are no longer operator-editable UI fields --
+    // only touched when the caller explicitly supplies them (kept purely for
+    // schema/API backward compatibility with anything that still sends
+    // them), otherwise the profile's existing stored values pass through
+    // unchanged.
+    const host = Object.hasOwn(options, 'host') ? options.host : existing.host;
+    const port = Object.hasOwn(options, 'port') ? options.port : existing.port;
+    const clientId = Object.hasOwn(options, 'clientId') ? options.clientId : existing.clientId;
     if (!isLoopbackHost(host)) throw new TypeError('Broker host must be loopback');
     if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new TypeError('Invalid broker port');
     if (!Number.isSafeInteger(clientId) || clientId < 0 || clientId > 2147483647) throw new TypeError('Invalid broker client ID');

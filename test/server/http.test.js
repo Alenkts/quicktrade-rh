@@ -54,6 +54,13 @@ function createFakeCore() {
     healthzCode: null,
     robinhoodLoginBehavior: 'AUTHENTICATED',
     robinhoodLoginCalls: [],
+    strikeSelection: {
+      metric: 'PREMIUM', lo: '1.00', hi: '2.50', candidateCount: 5,
+      listedOffsetRank: 0, listedOffsetLabel: 'ATM',
+      maxOptionSpreadDollars: '0.25', maxOptionSpreadPercent: '0.20',
+      maxContractPremiumDollars: '500',
+    },
+    strikeSelectionCalls: [],
     positionsItems: [],
     positionsBehavior: 'OK',
     reconciliationUnresolved: {
@@ -84,9 +91,14 @@ function createFakeCore() {
       if (url.pathname === '/healthz' && req.method === 'GET') {
         return send(200, {
           ready: state.healthzReady, environment: 'PAPER', accountMask: '•••1234',
-          ibkrHost: '127.0.0.1', ibkrPort: 7497, strikeSelection: null,
+          ibkrHost: '127.0.0.1', ibkrPort: 7497, strikeSelection: state.strikeSelection,
           ...(state.healthzReady ? {} : { code: state.healthzCode }),
         });
+      }
+      if (url.pathname === '/private/v1/strike-selection' && req.method === 'POST') {
+        state.strikeSelectionCalls.push(body);
+        state.strikeSelection = { ...state.strikeSelection, ...body };
+        return send(200, { status: 'OK', strikeSelection: state.strikeSelection });
       }
       if (url.pathname === '/private/v1/preview-trade' && req.method === 'POST') {
         return send(200, {
@@ -204,13 +216,13 @@ before(async () => {
 
   dataDir = mkdtempSync(join(tmpdir(), 'quickytrade-http-test-'));
 
-  child = spawn(process.execPath, ['server.mjs'], {
+  child = spawn(process.execPath, ['src/server.mjs'], {
     cwd: ROOT,
     env: {
       ...process.env,
       PORT: String(PORT),
       QT_WEBHOOK_INGRESS_PORT: String(INGRESS_PORT),
-      QT_TRADING_MODE: 'paper_tws',
+      QT_TRADING_MODE: 'core_execution',
       QT_CORE_URL: `http://127.0.0.1:${CORE_PORT}`,
       QT_CORE_TOKEN: CORE_TOKEN,
       QT_DATA_DIR: dataDir,
@@ -452,7 +464,7 @@ async function seedOpenEntry() {
   const created = await fetch(`${base}/api/trade-intents/manual`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      profileId: 'paper-tws', symbol: 'QQQ', strikeSelection: 'EXACT', expiry: '20261231', strike: 500,
+      profileId: 'robinhood-sim', symbol: 'QQQ', strikeSelection: 'EXACT', expiry: '20261231', strike: 500,
       right: 'C', entryPolicy: 'MARKETABLE_LIMIT', managementMode: 'APP_MANAGED',
       managementProfileId: 'paper-balanced-v1',
     }),
@@ -564,7 +576,7 @@ test('close endpoint never submits a second order for a retried (same) requestId
 // Regression test: these must reflect what the running server can actually
 // do, not a stale hardcoded false -- manual paper entry, app-managed
 // protection/transitions, and TradingView auto-submit are all real, working
-// capabilities in paper_tws mode with a ready, non-live core (this test
+// capabilities in core_execution mode with a ready, non-live core (this test
 // harness's fixture); only live entry stays false, since this fixture's fake
 // core reports PAPER.
 
@@ -669,6 +681,65 @@ test('runtime capabilities reflect real manual/app-managed availability, not a s
   assert.equal(body.capabilities.tradingviewPaperEntry, true);
   // This fixture's fake core reports PAPER, so live entry stays false too.
   assert.equal(body.capabilities.liveEntry, false);
+});
+
+// ---- PUT /api/strike-selection ---------------------------------------------
+
+test('strike-selection PUT forwards the max-spread fields to the core and persists them for restart reapply', async () => {
+  const response = await fetch(`${base}/api/strike-selection`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ maxOptionSpreadDollars: '3.00', maxOptionSpreadPercent: '0.75' }),
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.strikeSelection.maxOptionSpreadDollars, '3.00');
+  assert.equal(body.strikeSelection.maxOptionSpreadPercent, '0.75');
+  const lastCall = fakeCore.state.strikeSelectionCalls.at(-1);
+  assert.deepEqual(lastCall, { maxOptionSpreadDollars: '3.00', maxOptionSpreadPercent: '0.75' });
+
+  // Reset to a distinct value and confirm reconcileStrikeSelection() re-pushes
+  // the durably-persisted operator choice on the next runtime poll -- exactly
+  // the same restart-survives-it contract metric/listedOffsetRank already
+  // have, mirrored here so the spread limits do not quietly revert either.
+  fakeCore.state.strikeSelection = {
+    ...fakeCore.state.strikeSelection, maxOptionSpreadDollars: '0.25', maxOptionSpreadPercent: '0.20',
+  };
+  const runtimeResponse = await fetch(`${base}/api/tradingview/runtime?refresh=1`);
+  const runtimeBody = await runtimeResponse.json();
+  assert.equal(runtimeBody.core.strikeSelection.maxOptionSpreadDollars, '3.00');
+  assert.equal(runtimeBody.core.strikeSelection.maxOptionSpreadPercent, '0.75');
+});
+
+test('strike-selection PUT with no recognized fields is rejected before reaching the core', async () => {
+  const callsBefore = fakeCore.state.strikeSelectionCalls.length;
+  const response = await fetch(`${base}/api/strike-selection`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ maxOptionSpreadDollars: 3.0 }),  // a JSON number, not the required string.
+  });
+  assert.equal(response.status, 400);
+  const body = await response.json();
+  assert.equal(body.code, 'STRIKE_SELECTION_FIELD_REQUIRED');
+  assert.equal(fakeCore.state.strikeSelectionCalls.length, callsBefore);
+});
+
+test('strike-selection PUT forwards the per-contract premium cap field and persists it for restart reapply', async () => {
+  const response = await fetch(`${base}/api/strike-selection`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ maxContractPremiumDollars: '1000' }),
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.strikeSelection.maxContractPremiumDollars, '1000');
+  const lastCall = fakeCore.state.strikeSelectionCalls.at(-1);
+  assert.deepEqual(lastCall, { maxContractPremiumDollars: '1000' });
+
+  fakeCore.state.strikeSelection = { ...fakeCore.state.strikeSelection, maxContractPremiumDollars: '500' };
+  const runtimeResponse = await fetch(`${base}/api/tradingview/runtime?refresh=1`);
+  const runtimeBody = await runtimeResponse.json();
+  assert.equal(runtimeBody.core.strikeSelection.maxContractPremiumDollars, '1000');
 });
 
 // ---- verification gates from docs/REVIEW_2026-07-25.md --------------------
@@ -860,7 +931,7 @@ test('the manual preview never returns an unmasked account number', async () => 
   const created = await fetch(`${base}/api/trade-intents/manual`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      profileId: 'paper-tws', symbol: 'QQQ', strikeSelection: 'EXACT', expiry: '20261231', strike: 500,
+      profileId: 'robinhood-sim', symbol: 'QQQ', strikeSelection: 'EXACT', expiry: '20261231', strike: 500,
       right: 'C', entryPolicy: 'MARKETABLE_LIMIT', managementMode: 'APP_MANAGED',
       managementProfileId: 'paper-balanced-v1',
     }),
