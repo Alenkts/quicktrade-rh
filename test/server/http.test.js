@@ -52,8 +52,6 @@ function createFakeCore() {
     submissionOutcomes: new Map(),
     healthzReady: true,
     healthzCode: null,
-    robinhoodLoginBehavior: 'AUTHENTICATED',
-    robinhoodLoginCalls: [],
     strikeSelection: {
       metric: 'PREMIUM', lo: '1.00', hi: '2.50', candidateCount: 5,
       listedOffsetRank: 0, listedOffsetLabel: 'ATM',
@@ -122,6 +120,7 @@ function createFakeCore() {
       }
       if (url.pathname === '/private/v1/close-trade' && req.method === 'POST') {
         state.closeCallCount += 1;
+        state.lastCloseTradePayload = body;
         if (state.closeBehavior === 'SUBMITTED') {
           return send(200, {
             status: 'SUBMITTED', correlationId: body.correlationId, brokerOrderId: '9100',
@@ -155,16 +154,7 @@ function createFakeCore() {
           unresolved: state.reconciliationUnresolved,
         });
       }
-      if (url.pathname === '/private/v1/robinhood/login' && req.method === 'POST') {
-        state.robinhoodLoginCalls.push(body);
-        if (state.robinhoodLoginBehavior === 'AUTHENTICATED') {
-          return send(200, { authenticated: true, detail: 'AUTHENTICATED' });
-        }
-        if (state.robinhoodLoginBehavior === 'NOT_AUTHENTICATED') {
-          return send(200, { authenticated: false, detail: 'AUTHENTICATION_NOT_PROVEN' });
-        }
-        return send(400, { authenticated: false, detail: 'ROBINHOOD_MODE_NOT_ACTIVE' });
-      }
+
       if (url.pathname === '/private/v1/submission-outcome' && req.method === 'GET') {
         const correlationId = url.searchParams.get('correlationId');
         if (!state.submissionOutcomes.has(correlationId)) return send(404, { status: 'NOT_FOUND', correlationId });
@@ -572,6 +562,22 @@ test('close endpoint never submits a second order for a retried (same) requestId
   assert.equal(fakeCore.state.closeCallCount, callCountBefore + 1); // exactly one real broker call, not two.
 });
 
+test('close endpoint forwards managementMode: USER_MANAGED and ownership: APP_OWNED to core', async () => {
+  const entryCorrelationId = await seedOpenEntry();
+  fakeCore.state.closeBehavior = 'SUBMITTED';
+  const requestId = randomUUID();
+  const response = await fetch(`${base}/api/trades/${encodeURIComponent(entryCorrelationId)}/close`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'FULL_FLATTEN', requestId }),
+  });
+  assert.equal(response.status, 202);
+  assert.ok(fakeCore.state.lastCloseTradePayload);
+  assert.equal(fakeCore.state.lastCloseTradePayload.managementMode, 'USER_MANAGED');
+  assert.equal(fakeCore.state.lastCloseTradePayload.ownership, 'APP_OWNED');
+  assert.equal(fakeCore.state.lastCloseTradePayload.source, 'MANUAL_UI');
+  assert.equal(fakeCore.state.lastCloseTradePayload.alertId, requestId);
+});
+
 // ---- GET /api/tradingview/runtime capability flags -----------------------
 // Regression test: these must reflect what the running server can actually
 // do, not a stale hardcoded false -- manual paper entry, app-managed
@@ -618,57 +624,7 @@ test('reconciliation proxy surfaces an unresolved transition exactly as the core
   };
 });
 
-// ---- POST /api/robinhood/login -- credential capture through the app -----
-// Thin, credential-blind proxy to the core's /private/v1/robinhood/login.
-// These assert the Node-side forwarding contract only; the core's own
-// proof/never-leak-the-password logic is covered in
-// core/tests/test_robinhood_login_endpoint.py.
 
-test('robinhood login proxies credentials to the core and relays a successful outcome', async () => {
-  fakeCore.state.robinhoodLoginBehavior = 'AUTHENTICATED';
-  fakeCore.state.robinhoodLoginCalls = [];
-  const response = await fetch(`${base}/api/robinhood/login`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ username: 'operator', password: 'hunter2', mfaCode: '123456' }),
-  });
-  assert.equal(response.status, 200);
-  const body = await response.json();
-  assert.equal(body.authenticated, true);
-  assert.equal(fakeCore.state.robinhoodLoginCalls.length, 1);
-  assert.deepEqual(fakeCore.state.robinhoodLoginCalls[0], {
-    username: 'operator', password: 'hunter2', mfaCode: '123456',
-  });
-  // The response is never logged/echoed with the password -- only the core's
-  // own authenticated/detail shape comes back.
-  assert.equal('password' in body, false);
-});
-
-test('robinhood login relays a failed-but-well-formed outcome as 200, not an error', async () => {
-  fakeCore.state.robinhoodLoginBehavior = 'NOT_AUTHENTICATED';
-  const response = await fetch(`${base}/api/robinhood/login`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ username: 'operator', password: 'wrong' }),
-  });
-  assert.equal(response.status, 200);
-  const body = await response.json();
-  assert.equal(body.authenticated, false);
-  assert.equal(body.detail, 'AUTHENTICATION_NOT_PROVEN');
-});
-
-test('robinhood login requires content-type application/json, matching every other JSON POST route', async () => {
-  const response = await fetch(`${base}/api/robinhood/login`, {
-    method: 'POST', body: JSON.stringify({ username: 'operator', password: 'hunter2' }),
-  });
-  assert.equal(response.status, 415);
-});
-
-test('a bodyless cross-site POST cannot reach the robinhood login route either', async () => {
-  const response = await fetch(`${base}/api/robinhood/login`, {
-    method: 'POST', headers: { origin: 'https://evil.example' },
-  });
-  assert.equal(response.status, 403);
-  assert.equal((await response.json()).code, 'CROSS_ORIGIN_FORBIDDEN');
-});
 
 test('runtime capabilities reflect real manual/app-managed availability, not a stale hardcoded false', async () => {
   const response = await fetch(`${base}/api/tradingview/runtime?refresh=1`);

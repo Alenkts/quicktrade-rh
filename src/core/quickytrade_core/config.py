@@ -44,7 +44,7 @@ class CoreConfig:
     max_option_spread_dollars: Decimal = Decimal("0.25")
     max_option_spread_percent: Decimal = Decimal("0.20")
     max_contract_premium_dollars: Decimal = Decimal("500")
-    max_contracts_per_order: int = 1
+    max_contracts_per_order: int = 50
     # Minimum acceptable option premium (per share, i.e. the quoted mid) for a
     # NEW entry. Sub-dollar 0DTE premium makes per-contract commission a
     # dominant share of gross P&L, and one tick is a double-digit percentage
@@ -52,7 +52,7 @@ class CoreConfig:
     # expressed accurately at that price. Blocks with PREMIUM_BELOW_MINIMUM
     # rather than silently accepting economics the policy cannot express.
     # Entries only -- never applied to a close, protection leg, or trail.
-    min_entry_premium: Decimal = Decimal("1.00")
+    min_entry_premium: Decimal = Decimal("0.40")
     # How far the option's mid may move between the quote that determined the
     # strike, the size, and every protection level, and the re-validation
     # immediately before placeOrder. Expressed against the order's own limit
@@ -63,8 +63,8 @@ class CoreConfig:
     # inject with each open (from the Node connection profile's
     # capital_per_trade_dollars). The core never sizes from this value -- it
     # exists so a budget that could never bind, because
-    # max_contracts_per_order is still at its conservative default of 1, is
-    # rejected at startup instead of silently producing one-contract orders.
+    # max_contracts_per_order is still at its configured default of 50, is
+    # rejected at startup instead of silently producing capped orders.
     expected_capital_per_trade_dollars: Decimal | None = None
     max_signal_age: timedelta = timedelta(minutes=5)
     max_signal_future_skew: timedelta = timedelta(seconds=30)
@@ -246,8 +246,8 @@ class CoreConfig:
             strike_target_hi=Decimal(os.environ.get("QT_STRIKE_TARGET_HI", "2.50")),
             strike_candidate_count=int(os.environ.get("QT_STRIKE_CANDIDATE_COUNT", "5")),
             strike_listed_offset_rank=int(os.environ.get("QT_STRIKE_LISTED_OFFSET_RANK", "0")),
-            max_contracts_per_order=int(os.environ.get("QT_MAX_CONTRACTS_PER_ORDER", "1")),
-            min_entry_premium=Decimal(os.environ.get("QT_MIN_ENTRY_PREMIUM", "1.00")),
+            max_contracts_per_order=int(os.environ.get("QT_MAX_CONTRACTS_PER_ORDER", "50")),
+            min_entry_premium=Decimal(os.environ.get("QT_MIN_ENTRY_PREMIUM", "0.40")),
             max_option_spread_dollars=Decimal(os.environ.get("QT_MAX_OPTION_SPREAD_DOLLARS", "0.25")),
             max_option_spread_percent=Decimal(os.environ.get("QT_MAX_OPTION_SPREAD_PERCENT", "0.20")),
             max_contract_premium_dollars=Decimal(os.environ.get("QT_MAX_CONTRACT_PREMIUM_DOLLARS", "500")),

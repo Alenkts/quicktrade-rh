@@ -95,6 +95,8 @@ test('strict validation enforces schema, fields, enum, body age, and clock skew'
     [payload({ action: 'BUY' }), 'INVALID_ACTION'],
     [payload({ ticker: 'spy' }), 'INVALID_TICKER'],
     [{ ...payload(), account_id: 'DU123' }, 'UNKNOWN_FIELDS'],
+    [payload({ alert_id: 'AAPL' }), 'ALERT_ID_STATIC_DISALLOWED'],
+    [payload({ alert_id: 'SPY' }), 'ALERT_ID_STATIC_DISALLOWED'],
     [payload({ sent_at: '2026-07-18T14:54:59.999Z' }), 'ALERT_TOO_OLD'],
     [payload({ sent_at: '2026-07-18T15:00:30.001Z' }), 'ALERT_FROM_FUTURE'],
   ];
@@ -672,6 +674,7 @@ test('resolveSubmissionUnknown resolves an ambiguous submission to SUBMITTED onc
     const after = store.getAlertStatus('tradingview', 'resolve-filled-1');
     assert.equal(after.status, 'SUBMITTED');
     assert.equal(after.order.status, 'SUBMITTED');
+    assert.equal(after.order.errorCode, null);
     assert.equal(store.listSubmissionUnknownAlerts().length, 0);
   } finally {
     store.close();

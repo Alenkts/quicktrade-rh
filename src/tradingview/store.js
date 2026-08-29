@@ -439,9 +439,9 @@ export class TradingViewStore {
       `).run(status, now, intentId);
       if (Number(intentChanged.changes) !== 1) return false;
       this.db.prepare(`
-        UPDATE orders SET status = ?, error_code = COALESCE(?, error_code), updated_at = ?
+        UPDATE orders SET status = ?, error_code = (CASE WHEN ? = 'SUBMITTED' THEN NULL ELSE COALESCE(?, error_code) END), updated_at = ?
         WHERE intent_id = ? AND status = 'SUBMISSION_UNKNOWN'
-      `).run(status, errorCode, now, intentId);
+      `).run(status, status, errorCode, now, intentId);
       this.#event(intentId, 'SUBMISSION_UNKNOWN_RESOLVED', { resolvedStatus: status, errorCode }, now);
       return true;
     });
@@ -560,62 +560,104 @@ export class TradingViewStore {
       throw new RangeError('limit must be an integer from 1 through 500');
     }
     return this.db.prepare(`
-      SELECT i.*
-      FROM signal_intents i
+      SELECT
+        i.id, i.correlation_id, i.source, i.alert_id, i.payload_hash, i.payload_json,
+        i.execution_eligible, i.management_mode, i.management_policy_id, i.management_policy_json,
+        i.status, i.created_at, i.updated_at,
+        o.id AS o_id,
+        o.attempt_number AS o_attempt_number,
+        o.idempotency_key AS o_idempotency_key,
+        o.status AS o_status,
+        o.broker AS o_broker,
+        o.broker_order_id AS o_broker_order_id,
+        o.error_code AS o_error_code,
+        o.created_at AS o_created_at,
+        o.updated_at AS o_updated_at
+      FROM (
+        SELECT * FROM signal_intents ORDER BY id DESC LIMIT ?
+      ) i
+      LEFT JOIN (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY intent_id ORDER BY id DESC) AS rn
+        FROM orders
+      ) o ON o.intent_id = i.id AND o.rn = 1
       ORDER BY i.id DESC
-      LIMIT ?
-    `).all(limit).map((row) => {
-      const intent = this.#mapIntent(row);
-      const order = this.db.prepare(`
-        SELECT id, attempt_number, idempotency_key, status, broker, broker_order_id,
-               error_code, created_at, updated_at
-        FROM orders WHERE intent_id = ? ORDER BY id DESC LIMIT 1
-      `).get(row.id);
-      return {
-        ...intent,
-        order: order ? {
-          id: Number(order.id),
-          attemptNumber: Number(order.attempt_number),
-          idempotencyKey: order.idempotency_key,
-          status: order.status,
-          broker: order.broker,
-          brokerOrderId: order.broker_order_id,
-          errorCode: order.error_code,
-          createdAt: order.created_at,
-          updatedAt: order.updated_at,
-        } : null,
-      };
-    });
+    `).all(limit).map((row) => ({
+      id: Number(row.id),
+      correlation_id: row.correlation_id,
+      source: row.source,
+      alertId: row.alert_id,
+      payloadHash: row.payload_hash,
+      payload: parseJson(row.payload_json),
+      executionEligible: row.execution_eligible === 1,
+      managementMode: row.management_mode || 'LEGACY_ENTRY_ONLY',
+      managementPolicyId: row.management_policy_id || null,
+      managementPolicy: row.management_policy_json ? parseJson(row.management_policy_json) : null,
+      status: row.status,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      order: row.o_id != null ? {
+        id: Number(row.o_id),
+        attemptNumber: Number(row.o_attempt_number),
+        idempotencyKey: row.o_idempotency_key,
+        status: row.o_status,
+        broker: row.o_broker,
+        brokerOrderId: row.o_broker_order_id,
+        errorCode: row.o_error_code,
+        createdAt: row.o_created_at,
+        updatedAt: row.o_updated_at,
+      } : null,
+    }));
   }
 
   listSubmissionUnknownAlerts() {
     return this.db.prepare(`
-      SELECT i.*
-      FROM signal_intents i
-      WHERE i.status = 'SUBMISSION_UNKNOWN'
+      SELECT
+        i.id, i.correlation_id, i.source, i.alert_id, i.payload_hash, i.payload_json,
+        i.execution_eligible, i.management_mode, i.management_policy_id, i.management_policy_json,
+        i.status, i.created_at, i.updated_at,
+        o.id AS o_id,
+        o.attempt_number AS o_attempt_number,
+        o.idempotency_key AS o_idempotency_key,
+        o.status AS o_status,
+        o.broker AS o_broker,
+        o.broker_order_id AS o_broker_order_id,
+        o.error_code AS o_error_code,
+        o.created_at AS o_created_at,
+        o.updated_at AS o_updated_at
+      FROM (
+        SELECT * FROM signal_intents WHERE status = 'SUBMISSION_UNKNOWN' ORDER BY id DESC
+      ) i
+      LEFT JOIN (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY intent_id ORDER BY id DESC) AS rn
+        FROM orders
+      ) o ON o.intent_id = i.id AND o.rn = 1
       ORDER BY i.id DESC
-    `).all().map((row) => {
-      const intent = this.#mapIntent(row);
-      const order = this.db.prepare(`
-        SELECT id, attempt_number, idempotency_key, status, broker, broker_order_id,
-               error_code, created_at, updated_at
-        FROM orders WHERE intent_id = ? ORDER BY id DESC LIMIT 1
-      `).get(row.id);
-      return {
-        ...intent,
-        order: order ? {
-          id: Number(order.id),
-          attemptNumber: Number(order.attempt_number),
-          idempotencyKey: order.idempotency_key,
-          status: order.status,
-          broker: order.broker,
-          brokerOrderId: order.broker_order_id,
-          errorCode: order.error_code,
-          createdAt: order.created_at,
-          updatedAt: order.updated_at,
-        } : null,
-      };
-    });
+    `).all().map((row) => ({
+      id: Number(row.id),
+      correlation_id: row.correlation_id,
+      source: row.source,
+      alertId: row.alert_id,
+      payloadHash: row.payload_hash,
+      payload: parseJson(row.payload_json),
+      executionEligible: row.execution_eligible === 1,
+      managementMode: row.management_mode || 'LEGACY_ENTRY_ONLY',
+      managementPolicyId: row.management_policy_id || null,
+      managementPolicy: row.management_policy_json ? parseJson(row.management_policy_json) : null,
+      status: row.status,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      order: row.o_id != null ? {
+        id: Number(row.o_id),
+        attemptNumber: Number(row.o_attempt_number),
+        idempotencyKey: row.o_idempotency_key,
+        status: row.o_status,
+        broker: row.o_broker,
+        brokerOrderId: row.o_broker_order_id,
+        errorCode: row.o_error_code,
+        createdAt: row.o_created_at,
+        updatedAt: row.o_updated_at,
+      } : null,
+    }));
   }
 
   recordSecurityEvent({ source, eventType = 'WEBHOOK_REJECTED', code, details = {} }) {

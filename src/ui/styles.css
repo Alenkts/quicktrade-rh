@@ -49,7 +49,19 @@ code,kbd,pre,.mono,.status-pill,.facts dd,table,.stat-value,.nav-label{font-fami
 /* ---------------------------------------------------------------- shell -- */
 .console{height:100vh;display:flex;overflow:hidden}
 .console-main{flex:1;display:flex;flex-direction:column;min-width:0;overflow:hidden}
-.console-content{flex:1;overflow-y:auto;padding:24px 28px;display:grid;gap:16px;align-content:start;max-width:1040px;width:100%}
+/* grid-template-columns is explicit (not the `auto`-track default) so the
+   single implicit column is a real minmax(0, 1fr): wide descendants -- the
+   positions table, the stat-card row -- can never blow the whole grid out
+   past this container's own width. Without it, an unshrinkable child (e.g.
+   the table's ACTIONS column) forces every sibling section (stat cards,
+   ladder-underfunded banner, management transitions) to overflow the page
+   instead of the table's own `.table-wrap` scrollbar taking the overflow
+   as intended. */
+/* max-width was a flat 1040px regardless of window size, so a wide desktop
+   left most of its landscape unused beside the content column. It now scales
+   with the viewport (up to a readability ceiling) instead of one fixed
+   number. */
+.console-content{flex:1;overflow-y:auto;overflow-x:hidden;padding:24px 28px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px;align-content:start;max-width:min(1600px,96%);width:100%}
 .console-spacer{flex:1}
 
 /* ------------------------------------------------------------- nav rail -- */
@@ -108,6 +120,10 @@ code,kbd,pre,.mono,.status-pill,.facts dd,table,.stat-value,.nav-label{font-fami
 .panel--dark .positions-status-row{border-bottom-color:var(--ocean-line);color:var(--on-dark-dim)}
 .panel--dark .secondary{background:var(--ocean-input);border-color:var(--ocean-input-line);color:var(--on-dark)}
 .panel--dark .secondary:hover{background:oklch(30% 0.045 220)}
+.stale-warning{color:var(--yellow)!important}
+.stale-critical{color:var(--red-deep)!important;font-weight:600}
+.panel--dark td.stale-warning{color:oklch(75% 0.15 85)!important}
+.panel--dark td.stale-critical{color:var(--red)!important;font-weight:600}
 
 /* ------------------------------------------------------------ overview --- */
 .stat-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
@@ -170,12 +186,64 @@ th,td{padding:8px 12px;text-align:left;white-space:nowrap;border-bottom:1px soli
 th{position:sticky;top:0;background:var(--panel);z-index:1;color:var(--dim);font-size:9px;font-weight:600;letter-spacing:.04em}
 tbody tr:hover,tbody tr.selected{background:var(--panel2)}
 .empty-cell{text-align:center;padding:34px 18px;color:var(--dim);font-size:12px;white-space:normal}
+
+/* Active Positions' ACTIONS column (qty selector, partial-close/flatten) is
+   the operator's one way to close a live position from this table. Pinning
+   it means it never depends on the operator noticing and using the table's
+   own horizontal scrollbar to reach it -- it's on-screen at every scroll
+   position, including on the narrow end of the responsive range. Scoped to
+   this one panel: other tables' last column (CORRELATION, SOURCE, ...) is
+   informational, not an action, and shouldn't be pinned. */
+#activeTradesPanel .table-wrap table th:last-child,
+#activeTradesPanel .table-wrap table td:last-child{position:sticky;right:0;background:var(--ocean-panel);box-shadow:-8px 0 8px -8px oklch(0% 0 0 / .35)}
+#activeTradesPanel .table-wrap table th:last-child{z-index:2}
+#activeTradesPanel .table-wrap table tbody tr:hover td:last-child,
+#activeTradesPanel .table-wrap table tbody tr.selected td:last-child{background:oklch(26% 0.045 220)}
+
+/* The ACTIONS cell's qty input was never given its own width, so it
+   inherited the generic `.control{width:100%}` rule and stretched to fill
+   whatever width auto table-layout happened to hand the column (206px for a
+   1-3 digit contract count) -- pushing PARTIAL CLOSE/FLATTEN out past the
+   column's own box. That's what the sticky-column fix above needed a real
+   width to pin *to*: without this, the buttons render past the now-fixed
+   sticky boundary and are clipped by the panel's overflow:hidden instead of
+   just being scrollable. A flex row with an intentionally narrow input fixes
+   both the old scroll-to-find-it problem and today's clipping. */
+.row-actions{display:flex;align-items:center;gap:6px;flex-wrap:nowrap}
+.row-actions .qty-input{width:56px;flex:none}
 .positions-status-row{display:flex;align-items:center;gap:10px;padding:10px 20px;border-bottom:1px solid var(--line);color:var(--dim);font-size:11.5px;flex-wrap:wrap}
 .alert-filters{display:flex;gap:10px;align-items:flex-end;padding:12px 20px;flex-wrap:wrap}
 .alert-filters label{display:grid;gap:4px;font-size:8.5px;letter-spacing:.06em;color:var(--dim);text-transform:uppercase}
 .alert-filters .control{width:auto;min-width:130px}
 .alert-result-count{color:var(--dim);font-size:10.5px;margin-left:auto}
 .allocation-grid{display:grid;gap:8px;padding:0 20px 14px}
+/* .allocation-heading/.allocation-item are only ever rendered inside the
+   dark active-trades-panel, but had no color rules of their own -- their
+   <strong>/<span>/<small> children fell back to the page's default --text
+   (oklch 22% lightness), which sits on a background at the same ~22%
+   lightness. That's a ~1:1 contrast ratio: the protection-leg rows and
+   management-transitions log were rendering, taking up their real height,
+   with text that was there but effectively unreadable. What looked like
+   "blank space" under the position row was these rows, present but
+   invisible -- not the panel over-allocating height for few positions. */
+.allocation-heading{display:flex;flex-wrap:wrap;gap:2px 12px;align-items:baseline}
+.allocation-heading strong{color:var(--on-dark);font-weight:600;font-size:12px}
+.allocation-heading span{color:var(--on-dark-dim);font-size:11px}
+.allocation-item{display:flex;flex-wrap:wrap;gap:3px 12px;align-items:baseline;padding:7px 10px;border-radius:6px;background:var(--ocean-input);border:1px solid var(--ocean-line)}
+.allocation-item small{color:var(--on-dark-faint);font-size:9.5px;font-weight:700;letter-spacing:.04em;min-width:118px}
+.allocation-item strong{color:var(--on-dark);font-size:11px;font-weight:600}
+.allocation-item span{color:var(--on-dark-dim);font-size:11px}
+/* Distinguishes a leg with a real resting order at the broker from a
+   Robinhood synthetic stop, which has none until it fires -- see
+   legPlacementLabel/legPlacementClass in app.js and the Phase 6 note in
+   protection.py. Without this, both legs showed the identical 'SUBMITTED'
+   status pill even though only one of them was actually accepted and placed
+   at Robinhood. */
+.leg-placement{font:700 9px 'JetBrains Mono',monospace;letter-spacing:.03em;padding:2px 7px;border-radius:4px;background:var(--ocean-active);color:var(--on-dark-dim)}
+.leg-placement.ok{color:var(--green-on-dark);background:oklch(62% 0.15 150 / .18)}
+.leg-placement.working{color:var(--yellow);background:oklch(58% 0.11 85 / .18)}
+.leg-placement.critical{color:var(--red);background:oklch(58% 0.19 25 / .2)}
+.leg-placement-detail{flex-basis:100%;color:var(--on-dark-faint);font-size:10.5px;line-height:1.45}
 
 /* -------------------------------------------------------------- lists ---- */
 .check-list{list-style:none;padding:12px;margin:0;display:grid;gap:6px}
@@ -304,17 +372,6 @@ dialog::backdrop{background:oklch(22% 0.01 220 / .4)}
 .muted-label{color:var(--dim);font-size:10.5px}
 .danger-text{border-color:oklch(58% 0.19 25 / .35)}
 .danger-text:hover{background:oklch(58% 0.19 25 / .08);border-color:var(--red)}
-.token-capture-box{display:grid;gap:8px}
-.code-input{font-family:'JetBrains Mono',monospace;font-size:11px;resize:vertical;min-height:52px}
-.button-row{display:flex;gap:8px;flex-wrap:wrap}
-.token-helper-details{border:1px solid var(--line);border-radius:6px;background:var(--panel2);padding:10px 12px;font-size:11.5px}
-.token-helper-details summary{cursor:pointer;font-weight:600;color:var(--text)}
-.helper-content{padding-top:8px;display:grid;gap:8px}
-.helper-heading{margin:4px 0 2px;font-weight:600;color:var(--accent);font-size:11.5px}
-.step-list{margin:0;padding-left:18px;color:var(--dim);line-height:1.5;font-size:11.5px}
-.step-list a{color:var(--accent)}
-.snippet-wrapper{position:relative;display:grid;gap:6px}
-.code-snippet{margin:0;padding:8px 10px;max-height:120px;overflow-y:auto;background:var(--bg);border:1px solid var(--line);border-radius:4px;font:10px/1.45 'JetBrains Mono',monospace;color:var(--text);white-space:pre-wrap;word-break:break-all}
 .compact-btn{padding:4px 8px;font-size:9.5px;align-self:flex-start}
 .interactive-login-card{padding:12px;background:var(--panel2);border:1px solid var(--line);border-radius:6px;display:grid;gap:8px}
 .interactive-login-card strong{color:var(--text);font-size:11.5px}
@@ -323,8 +380,6 @@ dialog::backdrop{background:oklch(22% 0.01 220 / .4)}
 .interactive-login-active{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px;border:1px solid oklch(58% 0.11 85 / .45);border-radius:5px;background:oklch(58% 0.11 85 / .08);flex-wrap:wrap}
 .interactive-login-active strong{color:oklch(45% 0.11 85)}
 .active-status-text{display:grid;gap:2px}
-.legacy-creds-details .form-grid{margin-top:8px}
-.legacy-creds-details .wide{margin-top:8px}
 
 /* Execution control toolbar */
 .execution-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;background:var(--panel);border:1px solid var(--line);border-radius:10px}

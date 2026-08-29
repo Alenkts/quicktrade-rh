@@ -55,6 +55,55 @@ class RobinhoodTransportTests(unittest.TestCase):
         self.assertTrue(len(chains[0].expirations) > 0)
         self.assertTrue(len(chains[0].strikes) > 0)
 
+    def test_option_chains_caching(self):
+        underlying = self.transport.qualify_underlying("SPY")
+        chains1 = self.transport.option_chains(underlying)
+        self.assertIn("SPY", self.transport._chain_cache)
+        cached_ts, cached_chains = self.transport._chain_cache["SPY"]
+        self.assertEqual(chains1, cached_chains)
+
+        # Subsequent call returns cached object
+        chains2 = self.transport.option_chains(underlying)
+        self.assertEqual(chains1, chains2)
+        self.assertIs(chains1, chains2)
+
+    def test_quotes_concurrent_parallel_retrieval(self):
+        underlying = self.transport.qualify_underlying("SPY")
+        opt1 = self.transport.qualify_option(
+            underlying=underlying,
+            expiry="20260818",
+            strike=Decimal("560.00"),
+            right="C",
+            exchange="SMART",
+            trading_class="SPY",
+            multiplier="100",
+        )
+        opt2 = self.transport.qualify_option(
+            underlying=underlying,
+            expiry="20260818",
+            strike=Decimal("565.00"),
+            right="C",
+            exchange="SMART",
+            trading_class="SPY",
+            multiplier="100",
+        )
+        invalid_opt = QualifiedContract(
+            con_id=999999,
+            symbol="INVALID",
+            sec_type="OPT",
+            exchange="SMART",
+            currency="USD",
+            local_symbol="INVALID_OCC_SYMBOL",
+        )
+
+        quotes = self.transport.quotes_concurrent([opt1, opt2, invalid_opt])
+        self.assertEqual(len(quotes), 3)
+        self.assertIsNotNone(quotes[0])
+        self.assertIsNotNone(quotes[1])
+        self.assertIsNone(quotes[2])
+        self.assertEqual(quotes[0].source, "ROBINHOOD_SIMULATED")
+        self.assertEqual(quotes[1].source, "ROBINHOOD_SIMULATED")
+
     def test_qualify_option_and_quote(self):
         underlying = self.transport.qualify_underlying("SPY")
         opt = self.transport.qualify_option(

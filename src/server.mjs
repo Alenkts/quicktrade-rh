@@ -95,7 +95,7 @@ const ingress = WEBHOOK_CONFIGURED ? new TradingViewWebhookIngress({
   maxBodyBytes: WEBHOOK_MAX_BODY,
   maxAgeMs: WEBHOOK_MAX_AGE_MS,
   maxFutureSkewMs: WEBHOOK_MAX_FUTURE_SKEW_MS,
-  maxRiskHintContracts: 1,
+  maxRiskHintContracts: Number(process.env.QT_MAX_RISK_HINT_CONTRACTS || process.env.QT_MAX_CONTRACTS_PER_ORDER || 50),
   allowedTickers: ALLOWED_TICKERS,
   allowedStrategies: ALLOWED_STRATEGIES,
   executionEligible: MODE === 'core_execution' && APP_MANAGEMENT_EXECUTION_AVAILABLE,
@@ -1095,7 +1095,19 @@ async function syncSubmissionUnknownOutcomes() {
   }));
 }
 
+// Robinhood accepts no option stop order and gives no one-cancels-all
+// guarantee (see protection.py's Phase 6 doc comment), so a STOP_LOSS leg's
+// "SUBMITTED" status never meant a resting order at the broker -- it means
+// this app has armed a local trigger and placed nothing anywhere.
+// synthetic_status/synthetic_order_id already carry that truth in the core's
+// own ledger (SELECT * in legs_for_correlation); this was the one place that
+// truth was being dropped before reaching the UI, which is why the operator
+// had no way to tell a real working order from a locally-watched one.
 function mapProtectionLeg(leg) {
+  const syntheticStatus = leg.synthetic_status || null;
+  const isSyntheticStop = leg.role === 'STOP_LOSS'
+    && typeof leg.broker_order_id === 'string'
+    && leg.broker_order_id.startsWith('SYNTH-STOP:');
   return {
     protectionId: leg.protection_id,
     role: leg.role,
@@ -1109,6 +1121,13 @@ function mapProtectionLeg(leg) {
     modifyStatus: leg.modify_status,
     cancelStatus: leg.cancel_status,
     updatedAt: leg.updated_at,
+    // True once a real Robinhood order exists for this leg: always true for
+    // TAKE_PROFIT (placed at submission time); for STOP_LOSS, only once the
+    // synthetic trigger has actually fired a real marketable SELL.
+    restingAtBroker: !isSyntheticStop || syntheticStatus === 'FIRED',
+    syntheticStatus: isSyntheticStop ? (syntheticStatus || 'ARMED') : null,
+    syntheticOrderId: isSyntheticStop ? (leg.synthetic_order_id || null) : null,
+    syntheticNote: isSyntheticStop ? (leg.synthetic_note || null) : null,
   };
 }
 
@@ -1467,6 +1486,15 @@ async function submitCloseIntent({ entryCorrelationId, mode, quantity, requestId
     source: 'MANUAL_UI',
     alertId: requestId,
     ownership: 'APP_OWNED',
+    // parse_management_contract (protection.py) requires both ownership and
+    // managementMode for any MANUAL_UI-sourced request -- ownership was set
+    // above but managementMode was never included here, so every close and
+    // flatten submitted through this app's own UI was unconditionally
+    // rejected with MANUAL_MANAGEMENT_SELECTION_REQUIRED before it ever
+    // reached the broker. USER_MANAGED, matching the local store.receive()
+    // call a few lines up: a close is terminal, there is no future exit to
+    // hand an app management policy for.
+    managementMode: 'USER_MANAGED',
     signal,
   };
 
@@ -1702,38 +1730,6 @@ async function route(req, res) {
     });
   }
 
-  // Token capture proxy: OAuth2 tokens (access_token, refresh_token, device_token)
-  // or intercepted network responses are forwarded directly to the core to write
-  // the session pickle and verify the session. Never logged or persisted in Node.
-  if (url.pathname === '/api/robinhood/token' && req.method === 'POST') {
-    if (MODE !== 'core_execution') {
-      return json(res, 400, { authenticated: false, detail: 'CAPTURE_ONLY_MODE' });
-    }
-    if (CORE_TOKEN.length < 32) {
-      return json(res, 503, { authenticated: false, detail: 'CORE_TOKEN_NOT_CONFIGURED' });
-    }
-    let tokenPayload;
-    try {
-      tokenPayload = await jsonBody(req);
-    } catch (error) {
-      return operatorError(res, error);
-    }
-    let response;
-    try {
-      response = await fetch(`${CORE_URL}/private/v1/robinhood/token`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${CORE_TOKEN}` },
-        body: JSON.stringify(tokenPayload),
-        signal: AbortSignal.timeout(15_000),
-      });
-    } catch {
-      return json(res, 503, { authenticated: false, detail: 'ROBINHOOD_TOKEN_CORE_UNAVAILABLE' });
-    }
-    const result = await response.json().catch(() => ({ authenticated: false, detail: 'ROBINHOOD_TOKEN_RESPONSE_INVALID' }));
-    await checkCore();
-    return json(res, response.ok ? 200 : response.status, { ...result, core: coreSnapshot });
-  }
-
   if (url.pathname === '/api/robinhood/logout' && req.method === 'POST') {
     if (MODE !== 'core_execution') {
       return json(res, 400, { authenticated: false, detail: 'CAPTURE_ONLY_MODE' });
@@ -1937,42 +1933,7 @@ async function route(req, res) {
     return json(res, response.ok ? 200 : response.status, result);
   }
 
-  // Thin, credential-blind proxy: the username/password/mfaCode the operator
-  // typed into this app's own dashboard are read once, forwarded straight to
-  // the core's /private/v1/robinhood/login over the already-authenticated
-  // loopback boundary, and never logged, stored, or echoed by this process --
-  // see jsonBody's own no-persistence contract and _robinhood_login's
-  // matching one on the core side.
-  if (url.pathname === '/api/robinhood/login' && req.method === 'POST') {
-    if (MODE !== 'core_execution') {
-      return json(res, 400, { authenticated: false, detail: 'CAPTURE_ONLY_MODE' });
-    }
-    if (CORE_TOKEN.length < 32) {
-      return json(res, 503, { authenticated: false, detail: 'CORE_TOKEN_NOT_CONFIGURED' });
-    }
-    let credentials;
-    try {
-      credentials = await jsonBody(req);
-    } catch (error) {
-      return operatorError(res, error);
-    }
-    let response;
-    try {
-      response = await fetch(`${CORE_URL}/private/v1/robinhood/login`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${CORE_TOKEN}` },
-        body: JSON.stringify(credentials),
-        signal: AbortSignal.timeout(15_000),
-      });
-    } catch {
-      return json(res, 503, { authenticated: false, detail: 'ROBINHOOD_LOGIN_CORE_UNAVAILABLE' });
-    }
-    const result = await response.json().catch(() => ({ authenticated: false, detail: 'ROBINHOOD_LOGIN_RESPONSE_INVALID' }));
-    // Re-check readiness immediately so the dashboard's next render reflects
-    // a successful login without waiting for the next poll interval.
-    await checkCore();
-    return json(res, response.ok ? 200 : response.status, { ...result, core: coreSnapshot });
-  }
+
 
   if (url.pathname === '/api/connection-profiles' && req.method === 'GET') {
     const items = operatorStore.listProfiles().map(overlayProfile);

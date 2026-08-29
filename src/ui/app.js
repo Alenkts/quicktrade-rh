@@ -532,6 +532,7 @@ function managementLabel(trade) {
 // genuinely unprotected (protection.status === 'OK' and legs is empty).
 function summarizeProtection(protection) {
   if (!protection || protection.status !== 'OK') return { label: 'UNAVAILABLE', cls: 'blocked' };
+  const ladder = protection.ladder;
   const legs = protection.legs || [];
   if (!legs.length) return { label: 'UNPROTECTED', cls: 'critical' };
   const allocatedLegs = legs.filter((leg) => Number(leg.quantity || 0) > 0);
@@ -542,6 +543,15 @@ function summarizeProtection(protection) {
     || leg.cancelStatus === 'CANCEL_UNKNOWN'
   ));
   if (unresolved) return { label: 'UNRESOLVED', cls: 'critical' };
+  const unhedged = allocatedLegs.some((leg) => (
+    leg.syntheticStatus === 'FIRE_REJECTED'
+    || leg.status === 'FAILED'
+    || (leg.role === 'STOP_LOSS' && (leg.status === 'BLOCKED' || leg.status === 'INERT'))
+  ));
+  if (unhedged) return { label: 'UNHEDGED', cls: 'critical' };
+  if (ladder?.underfunded) {
+    return { label: `UNDERFUNDED (${ladder.fundedLevels}/${ladder.configuredLevels})`, cls: 'blocked' };
+  }
   const working = allocatedLegs.filter((leg) => leg.status === 'SUBMITTED').length;
   const filled = allocatedLegs.filter((leg) => leg.status === 'FILLED').length;
   // A single working sibling must not mask a blocked/pending/cancelled leg
@@ -551,9 +561,108 @@ function summarizeProtection(protection) {
   return { label: 'PENDING', cls: 'queued' };
 }
 
+// Robinhood has no option stop order and no one-cancels-all guarantee (see
+// protection.py's Phase 6 doc comment), so a STOP_LOSS leg's 'SUBMITTED'
+// status has never meant a resting order at the broker the way a
+// TAKE_PROFIT leg's does -- it means this app is watching the option's live
+// bid locally and will send a real marketable SELL only once the trigger is
+// breached. The status pill alone doesn't say which is which; these three
+// read the restingAtBroker/syntheticStatus truth the server now forwards
+// (see server.mjs mapProtectionLeg) so the operator isn't left assuming a
+// broker-side stop order exists when none does.
+// restingAtBroker is undefined only when talking to a server that predates
+// this field (mapProtectionLeg always sets a real boolean once deployed) --
+// never render a guess in that case. Showing nothing is honest; showing
+// 'ARMED -- NOT AT BROKER' for a leg that might be a real working order
+// (e.g. TAKE_PROFIT, always resting at the broker once submitted) would be
+// actively wrong, not just uninformative.
+function legPlacementKnown(leg) {
+  return leg.restingAtBroker !== undefined;
+}
+
+function legPlacementLabel(leg) {
+  if (leg.restingAtBroker) return leg.role === 'STOP_LOSS' ? 'FIRED · SOLD AT BROKER' : 'AT BROKER';
+  switch (leg.syntheticStatus) {
+    case 'FIRING': return 'FIRING — SELL IN FLIGHT';
+    case 'FIRE_UNKNOWN': return 'FIRE UNKNOWN — VERIFY AT BROKER';
+    // finish_synthetic_fire_blocked (protection.py) deliberately does NOT
+    // re-arm this leg after a definitive broker rejection -- an automatic
+    // retry loop against an order the broker just refused would hammer it
+    // every sweep. That means this position has NO working stop-loss and
+    // never will again for this leg without the operator acting. Calling
+    // it 'STILL ARMED' (the previous label) said the opposite of what the
+    // code does.
+    case 'FIRE_REJECTED': return 'REJECTED — NO STOP IS ARMED';
+    case 'ARMED':
+    default: return 'ARMED — NOT AT BROKER';
+  }
+}
+
+function legPlacementClass(leg) {
+  if (leg.restingAtBroker) return 'ok';
+  switch (leg.syntheticStatus) {
+    case 'FIRE_UNKNOWN':
+    case 'FIRE_REJECTED': return 'critical';
+    case 'FIRING': return 'working';
+    default: return 'queued';
+  }
+}
+
+function legPlacementDetail(leg) {
+  switch (leg.syntheticStatus) {
+    case 'FIRE_UNKNOWN':
+      return 'The SELL may or may not have reached Robinhood -- verify the order at the broker before assuming either outcome.';
+    case 'FIRE_REJECTED':
+      return `Robinhood definitively rejected this stop's sell order (${leg.syntheticNote || 'reason unavailable'}) and it will not retry -- `
+        + 'this leg has no protection working anywhere. A common cause on Robinhood: the OCA take-profit sibling is still resting and Robinhood '
+        + 'will not let a second sell claim shares already committed to it. Cancel the sibling order or close the position manually at the broker.';
+    case 'FIRING':
+      return 'A real SELL was just sent; broker confirmation is pending.';
+    default:
+      return `No order is resting at Robinhood for this leg. This app is watching the option's live bid and will submit a real SELL only if ${leg.triggerPrice ? `$${leg.triggerPrice}` : 'the trigger'} is breached.`;
+  }
+}
+
+function reconciledAgeState(trade) {
+  if (!trade || !trade.lastReconciledAt) {
+    return {
+      label: '⚠️ STALE · never reconciled',
+      cls: 'stale-critical',
+      isStale: true,
+    };
+  }
+  const elapsedMs = Date.now() - new Date(trade.lastReconciledAt).getTime();
+  if (!Number.isFinite(elapsedMs)) {
+    return {
+      label: '⚠️ STALE · invalid date',
+      cls: 'stale-critical',
+      isStale: true,
+    };
+  }
+  const ageSec = elapsedMs / 1000;
+  if (ageSec >= 45) {
+    return {
+      label: `⚠️ STALE · as of ${age(trade.lastReconciledAt)}`,
+      cls: 'stale-critical',
+      isStale: true,
+    };
+  }
+  if (ageSec >= 15) {
+    return {
+      label: `as of ${age(trade.lastReconciledAt)}`,
+      cls: 'stale-warning',
+      isStale: false,
+    };
+  }
+  return {
+    label: `as of ${age(trade.lastReconciledAt)}`,
+    cls: 'stale-normal',
+    isStale: false,
+  };
+}
+
 function reconciledAgeLabel(trade) {
-  if (!trade.lastReconciledAt) return 'Stale · never reconciled';
-  return `as of ${age(trade.lastReconciledAt)}`;
+  return reconciledAgeState(trade).label;
 }
 
 // Repurposes the allocation-grid area (below the positions table) as the
@@ -585,17 +694,36 @@ function renderPositionDetail(trade) {
     );
     grid.append(warning);
   }
-  const legs = trade.protection?.legs || [];
+  // SKIPPED_ZERO_ALLOCATION legs never received a broker order and never
+  // will (see H5 in server.mjs's summarizeLadder: the position was too small
+  // to split across every configured tier). The LADDER UNDERFUNDED banner
+  // above already names exactly which tiers those are -- listing each one
+  // again here as its own row added noise, not information, especially with
+  // a 4-tier policy on a 1-contract position (3 dead rows for 1 live leg).
+  const allLegs = trade.protection?.legs || [];
+  const legs = allLegs.filter((leg) => leg.status !== 'SKIPPED_ZERO_ALLOCATION');
   if (!legs.length) {
-    grid.append(element('p', trade.protection?.status === 'OK'
-      ? 'No protection legs are recorded for this position.'
-      : 'Protection legs are unavailable for this position (the last read failed).', 'empty-note'));
+    // Distinguish "nothing was ever recorded" (unknown state) from "every
+    // configured tier came back zero-allocation" (known state: this position
+    // is genuinely unprotected, not just under-displayed) -- collapsing both
+    // into one generic message would hide the second, worse case.
+    const allSkipped = allLegs.length > 0 && allLegs.every((leg) => leg.status === 'SKIPPED_ZERO_ALLOCATION');
+    grid.append(element('p', allSkipped
+      ? 'Every configured protection tier received zero allocation for this position size -- no stop or take-profit is working at the broker.'
+      : trade.protection?.status === 'OK'
+        ? 'No protection legs are recorded for this position.'
+        : 'Protection legs are unavailable for this position (the last read failed).', 'empty-note'));
   } else {
     for (const leg of legs) {
       const item = element('div', undefined, 'allocation-item');
       item.append(
         element('small', `${leg.role}${leg.levelId ? ` · ${leg.levelId}` : ''}`),
         element('strong', display(leg.status)),
+      );
+      if (legPlacementKnown(leg)) {
+        item.append(element('span', legPlacementLabel(leg), `leg-placement ${legPlacementClass(leg)}`));
+      }
+      item.append(
         element('span', leg.triggerPrice ? `Trigger ${leg.triggerPrice}` : 'No trigger'),
         element('span', leg.limitPrice ? `Limit ${leg.limitPrice}` : 'No limit'),
         element('span', `Qty ${display(leg.quantity)}`),
@@ -603,6 +731,9 @@ function renderPositionDetail(trade) {
           ? `Actual ${leg.realizedDriftPercent} vs entry`
           : 'Actual % unavailable'),
       );
+      if (legPlacementKnown(leg) && leg.syntheticStatus && leg.syntheticStatus !== 'FIRED') {
+        item.append(element('span', legPlacementDetail(leg), 'leg-placement-detail'));
+      }
       grid.append(item);
     }
   }
@@ -648,8 +779,10 @@ function buildActiveTradeRow(trade) {
   protectionCell.append(element('span', protectionSummary.label, `status-pill ${protectionSummary.cls}`));
   const lifecycleCell = element('td');
   lifecycleCell.append(element('span', display(trade.lifecycleStatus), `status-pill ${statusClass(trade.lifecycleStatus)}`));
+  const staleState = reconciledAgeState(trade);
   const staleCell = element('td', reconciledAgeLabel(trade));
-  if (!trade.lastReconciledAt) staleCell.classList.add('stale-cell');
+  if (staleState.cls) staleCell.classList.add(staleState.cls);
+  if (staleState.isStale) staleCell.classList.add('stale-cell');
 
   const pnlNum = trade.realizedPnl !== null && trade.realizedPnl !== undefined ? Number(trade.realizedPnl) : null;
   const pnlCell = element('td');
@@ -1889,52 +2022,6 @@ function renderRobinhoodSession() {
   if (activeCard) activeCard.hidden = true;
 }
 
-async function robinhoodTokenSubmit(button) {
-  let input = $('#robinhoodTokenInput').value.trim();
-  if (!input) {
-    notify('Paste a Robinhood token, cURL command, or OAuth JSON payload first.');
-    return;
-  }
-  button.disabled = true;
-  try {
-    let payload;
-    if (input.startsWith('{') && input.endsWith('}')) {
-      try {
-        payload = JSON.parse(input);
-      } catch {
-        payload = { access_token: input };
-      }
-    } else {
-      const match = input.match(/(?:authorization|bearer)\s*[:=]?\s*(?:bearer\s+)?([a-zA-Z0-9_\-\.\+\/=]+)/i);
-      if (match && match[1].length > 10) {
-        payload = { access_token: match[1] };
-      } else if (input.toLowerCase().startsWith('bearer ')) {
-        payload = { access_token: input.slice(7).trim() };
-      } else {
-        payload = { access_token: input };
-      }
-    }
-    const result = await api('/api/robinhood/token', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    $('#robinhoodTokenInput').value = '';
-    if (result.core) {
-      state.runtime = { ...state.runtime, core: result.core };
-      renderRuntime();
-    }
-    renderRobinhoodSession();
-    notify(result.authenticated
-      ? `Robinhood session connected${result.account ? ` (Account ${result.account})` : ''}. Token saved to ~/.tokens/robinhood.pickle.`
-      : `Token not authenticated: ${result.detail || 'unknown error'}. Verify that the access token is active.`);
-  } catch (error) {
-    notifyFailure('ROBINHOOD TOKEN', `${error.code ? `${error.code}: ` : ''}${error.message}`, { code: error.code });
-  } finally {
-    button.disabled = false;
-  }
-}
-
 async function robinhoodLogout(button) {
   button.disabled = true;
   try {
@@ -1974,7 +2061,7 @@ async function robinhoodLaunchLogin(button) {
       startRobinhoodLoginPolling();
       notify('Robinhood login window opened. Log in to authenticate.');
     } else {
-      notify(`Could not launch login window: ${result.detail || 'unknown error'}. You can paste your token below.`);
+      notify(`Could not launch login window: ${result.detail || 'unknown error'}.`);
     }
   } catch (error) {
     notifyFailure('ROBINHOOD LOGIN LAUNCH', `${error.code ? `${error.code}: ` : ''}${error.message}`, { code: error.code });
@@ -2051,40 +2138,7 @@ async function robinhoodCancelLogin() {
   notify('Robinhood login window cancelled.');
 }
 
-async function robinhoodLogin(button) {
-  const username = $('#robinhoodUsername').value.trim();
-  const password = $('#robinhoodPassword').value;
-  const mfaCode = $('#robinhoodMfaCode').value.trim();
-  if (!username || !password) {
-    notify('Enter a Robinhood username and password first.');
-    return;
-  }
-  button.disabled = true;
-  try {
-    const result = await api('/api/robinhood/login', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password, mfaCode: mfaCode || undefined }),
-    });
-    // Never let the password linger in the DOM/memory longer than the single
-    // submit needs it for -- clear both fields regardless of outcome.
-    $('#robinhoodPassword').value = '';
-    $('#robinhoodMfaCode').value = '';
-    if (result.core) {
-      state.runtime = { ...state.runtime, core: result.core };
-      renderRuntime();
-    }
-    renderRobinhoodSession();
-    notify(result.authenticated
-      ? 'Robinhood session connected.'
-      : `Not authenticated: ${result.detail || 'unknown reason'}. If Robinhood is asking you to verify this device, check your email or the Robinhood app, then retry with the 6-digit code.`);
-  } catch (error) {
-    $('#robinhoodPassword').value = '';
-    notifyFailure('ROBINHOOD LOGIN', `${error.code ? `${error.code}: ` : ''}${error.message}`, { code: error.code });
-  } finally {
-    button.disabled = false;
-  }
-}
+
 
 // The execution-control pill answers one question at a glance: can this app
 // trade right now? It deliberately reports the *worst* of the two things it
@@ -2239,6 +2293,12 @@ async function loadCoreProcess() {
 }
 
 async function coreProcessAction(action, button) {
+  if (action === 'stop' && state.activeTrades && state.activeTrades.length > 0) {
+    const confirmed = window.confirm(
+      `WARNING: Active positions exist (${state.activeTrades.length}). Stopping the execution core terminates synthetic stop-loss supervision and active protection monitoring. Stop execution core anyway?`
+    );
+    if (!confirmed) return;
+  }
   button.disabled = true;
   try {
     const result = await api(`/api/core/process/${action}`, { method: 'POST' });
@@ -2366,31 +2426,7 @@ $('#toggleCoreProcess').addEventListener('click', (event) => {
 $('#restartCoreProcess').addEventListener('click', (event) => coreProcessAction('restart', event.target));
 $('#robinhoodLaunchLogin')?.addEventListener('click', (event) => robinhoodLaunchLogin(event.target));
 $('#robinhoodCancelLogin')?.addEventListener('click', () => robinhoodCancelLogin());
-$('#robinhoodTokenSubmit')?.addEventListener('click', (event) => robinhoodTokenSubmit(event.target));
 $('#robinhoodLogout')?.addEventListener('click', (event) => robinhoodLogout(event.target));
-$('#robinhoodPasteClip')?.addEventListener('click', async () => {
-  try {
-    const text = await navigator.clipboard.readText();
-    if (text) {
-      $('#robinhoodTokenInput').value = text;
-      notify('Token pasted from clipboard.');
-    } else {
-      notify('Clipboard is empty.');
-    }
-  } catch {
-    notify('Unable to access clipboard automatically. Please paste manually into the text box.');
-  }
-});
-$('#copyRhSnippet')?.addEventListener('click', async () => {
-  const code = $('#rhSnippetCode')?.textContent || '';
-  try {
-    await navigator.clipboard.writeText(code);
-    notify('Extractor snippet copied! Paste in browser Console on robinhood.com.');
-  } catch {
-    notify('Could not copy automatically. Please select and copy snippet text.');
-  }
-});
-$('#robinhoodLogin')?.addEventListener('click', (event) => robinhoodLogin(event.target));
 
 $('#flattenConfirmInput').addEventListener('input', (event) => {
   // Exact match, case-sensitive and untrimmed. The label says "Type FLATTEN";

@@ -165,6 +165,7 @@ const VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const TICKER = /^[A-Z][A-Z0-9./-]{0,14}$/;
 const ISO_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
 const BARE_TIMESTAMP_ALERT_ID = /^[0-9]+$|^\d{4}-\d{2}-\d{2}(?:[T:._-]\d{2})*(?:\.\d+)?Z?$/;
+const STATIC_ALERT_ID = /^[A-Z]{1,5}$/;
 
 function fail(code, message) {
   throw new WebhookError(code, message, 400);
@@ -245,6 +246,9 @@ export function parseAndValidatePayload(rawBody, {
     fail('UNSUPPORTED_SCHEMA_VERSION', `schema_version must be ${supportedSchemaVersion}`);
   }
   if (!IDENTIFIER.test(value.alert_id)) fail('INVALID_ALERT_ID', 'alert_id has an invalid format');
+  if (STATIC_ALERT_ID.test(value.alert_id)) {
+    fail('ALERT_ID_STATIC_DISALLOWED', 'alert_id cannot be a bare ticker or static identifier; include dynamic components like timestamp or order ID');
+  }
   if (BARE_TIMESTAMP_ALERT_ID.test(value.alert_id)) {
     fail('INVALID_ALERT_ID', 'alert_id must identify the signal, not just its time (e.g. "mystrat-IWM-P-2026-07-24T13:40:00Z")');
   }

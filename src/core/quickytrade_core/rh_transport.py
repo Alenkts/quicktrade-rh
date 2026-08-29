@@ -33,6 +33,7 @@ Fabricated fallback quotes and unverified logins exist **only** on the
 from __future__ import annotations
 
 import builtins
+import concurrent.futures
 import getpass
 import hashlib
 import logging
@@ -92,6 +93,7 @@ _ET = ZoneInfo("America/New_York")
 # This set only decides which SUBMISSION_UNKNOWN outcome to resolve to in the
 # absence of any execution evidence.
 _RH_NO_FILL_STATES = frozenset({"cancelled", "canceled", "rejected", "failed", "voided"})
+_CHAIN_CACHE_TTL_SECONDS = 600.0  # 10 minutes
 
 
 def _stable_con_id(key: str) -> int:
@@ -177,6 +179,7 @@ class RobinhoodTransport:
         self._sim_orders: dict[str, _SimulatedOrder] = {}  # order_id -> _SimulatedOrder
         self._stock_symbol_cache: dict[str, str] = {}
         self._option_occ_cache: dict[str, str] = {}
+        self._chain_cache: dict[str, tuple[float, Sequence[OptionChain]]] = {}
 
     @property
     def client_id(self) -> str:
@@ -716,6 +719,15 @@ class RobinhoodTransport:
 
     def option_chains(self, underlying: QualifiedContract) -> Sequence[OptionChain]:
         symbol = underlying.symbol
+        now_ts = datetime.now(tz=UTC).timestamp()
+
+        with self._lock:
+            cached = self._chain_cache.get(symbol)
+            if cached is not None:
+                cached_ts, cached_chains = cached
+                if now_ts - cached_ts < _CHAIN_CACHE_TTL_SECONDS:
+                    return cached_chains
+
         today_et = datetime.now(tz=_ET).date()
 
         if _ROBIN_STOCKS_AVAILABLE and not self.config.rh_simulated:
@@ -773,7 +785,7 @@ class RobinhoodTransport:
                     "CHAIN_UNAVAILABLE", f"Robinhood returned no usable listed strikes for {symbol}"
                 )
             strikes = tuple(sorted(strike_set))
-            return (
+            chains = (
                 OptionChain(
                     exchange="SMART",
                     underlying_con_id=underlying.con_id,
@@ -783,6 +795,9 @@ class RobinhoodTransport:
                     strikes=strikes,
                 ),
             )
+            with self._lock:
+                self._chain_cache[symbol] = (now_ts, chains)
+            return chains
 
         # SIMULATED-ONLY fabricated chain. Unreachable when config.rh_simulated
         # is False -- the live branch above always either returns a real
@@ -798,7 +813,7 @@ class RobinhoodTransport:
         for i in range(-50, 51):
             strikes_sim.append(Decimal(str(base)) + Decimal(i) * step)
 
-        return (
+        chains = (
             OptionChain(
                 exchange="SMART",
                 underlying_con_id=underlying.con_id,
@@ -808,6 +823,9 @@ class RobinhoodTransport:
                 strikes=tuple(strikes_sim),
             ),
         )
+        with self._lock:
+            self._chain_cache[symbol] = (now_ts, chains)
+        return chains
 
     def qualify_option(
         self,
@@ -995,7 +1013,7 @@ class RobinhoodTransport:
     def quotes_concurrent(
         self, contracts: Sequence[QualifiedContract], *, include_greeks: bool = True
     ) -> Sequence[Quote | None]:
-        """Quote many contracts, tolerating per-contract failure.
+        """Quote many contracts concurrently using ThreadPoolExecutor, tolerating per-contract failure.
 
         ``include_greeks`` is accepted for transport-contract parity and is
         inert here: Robinhood returns delta in the same option market-data
@@ -1010,16 +1028,31 @@ class RobinhoodTransport:
         strike scan into an ambiguous submission outcome for an order that
         was never sent.
         """
-        quotes: list[Quote | None] = []
-        for contract in contracts:
+        if not contracts:
+            return ()
+
+        def _fetch_one(contract: QualifiedContract) -> Quote | None:
             try:
-                quotes.append(self.quote(contract))
+                return self.quote(contract)
             except (BrokerDefinitiveError, BrokerAmbiguousError) as exc:
                 logger.debug(
                     "RobinhoodTransport: dropping candidate %s from the scan: %s",
                     contract.local_symbol, exc,
                 )
-                quotes.append(None)
+                return None
+            except Exception as exc:
+                logger.warning(
+                    "RobinhoodTransport: unexpected error quoting candidate %s: %s",
+                    contract.local_symbol, exc,
+                )
+                return None
+
+        if len(contracts) == 1:
+            return (_fetch_one(contracts[0]),)
+
+        max_workers = min(len(contracts), 10)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            quotes = list(executor.map(_fetch_one, contracts))
         return tuple(quotes)
 
     def market_rule(self, contract: QualifiedContract) -> Sequence[PriceIncrement]:

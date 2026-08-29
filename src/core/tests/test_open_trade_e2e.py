@@ -519,18 +519,18 @@ class ExecutionTests(unittest.TestCase):
         )
         self.assertEqual(Decimal("5.00"), engine.config.min_entry_premium)
 
-    # Same $500 capital / 100-multiplier math as above, but
-    # this engine uses the setUp fixture's default max_contracts_per_order (1)
+    # Same capital / 100-multiplier math as above, but
+    # this engine uses the setUp fixture's default max_contracts_per_order (50)
     # unchanged -- confirming the deployment ceiling actually clamps the
     # computed quantity rather than the capital math silently winning.
     def test_capital_per_trade_dollars_clamps_to_the_default_max_contracts_per_order(self):
-        self.assertEqual(1, self.config.max_contracts_per_order)
+        self.assertEqual(50, self.config.max_contracts_per_order)
         self.transport.option_quote = Quote(Decimal("1.26"), Decimal("1.32"), NOW, "LIVE")
         request = open_request("tv-capital-clamp-default")
-        request["signal"]["capital_per_trade_dollars"] = "500"
+        request["signal"]["capital_per_trade_dollars"] = "10000"
         result = self.engine.execute(request)
         self.assertEqual("SUBMITTED", result.status)
-        self.assertEqual(1, self.transport.placed[0].quantity)
+        self.assertEqual(50, self.transport.placed[0].quantity)
 
     # $5,000 capital at the same $0.93 mid/100-multiplier ($93/contract) floors
     # to 53 contracts (floor(5000/93) = 53) uncapped -- with an operator-raised

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hmac
 import json
-import re
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -17,18 +16,6 @@ from .rh_login_launcher import RobinhoodLoginLauncher
 MAX_BODY_BYTES = 64 * 1024
 
 
-def _clean_token_input(raw: str) -> str:
-    raw = raw.strip().strip("'\"")
-    match = re.search(
-        r"(?:authorization|bearer)\s*[:=]?\s*(?:bearer\s+)?([a-zA-Z0-9_\-\.\+\/=]+)",
-        raw,
-        re.IGNORECASE,
-    )
-    if match and len(match.group(1)) > 10:
-        return match.group(1).strip()
-    if raw.lower().startswith("bearer "):
-        return raw[7:].strip().strip("'\"")
-    return raw
 
 
 # Read-only GET routes (Phase 6): handlers never place, modify, or cancel an
@@ -246,8 +233,6 @@ class _Handler(BaseHTTPRequestHandler):
             "/private/v1/preview-trade",
             "/private/v1/place-trade",
             "/private/v1/close-trade",
-            "/private/v1/robinhood/login",
-            "/private/v1/robinhood/token",
             "/private/v1/robinhood/logout",
             "/private/v1/robinhood/launch-login",
             "/private/v1/robinhood/cancel-login",
@@ -273,12 +258,6 @@ class _Handler(BaseHTTPRequestHandler):
             request: Any = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._json(400, {"status": "BLOCKED", "code": "INVALID_JSON"})
-            return
-        if self.path == "/private/v1/robinhood/login":
-            self._robinhood_login(request)
-            return
-        if self.path == "/private/v1/robinhood/token":
-            self._robinhood_token(request)
             return
         if self.path == "/private/v1/robinhood/logout":
             self._robinhood_logout(request)
@@ -323,117 +302,6 @@ class _Handler(BaseHTTPRequestHandler):
         # durable ambiguity code rather than mistaking it for an HTTP failure.
         self._json(200, result.body, close=result.ambiguous)
 
-    def _robinhood_login(self, request: Any) -> None:
-        """Capture a Robinhood session using credentials the operator typed
-        into the app's own dashboard, or delegate to token capture if token
-        fields are supplied.
-        """
-        if isinstance(request, dict) and ("access_token" in request or "token" in request or "tokenData" in request):
-            self._robinhood_token(request)
-            return
-
-        transport = self.server.engine.transport
-        if not hasattr(transport, "login_with_credentials"):
-            self._json(503, {"authenticated": False, "detail": "ROBINHOOD_TRANSPORT_UNAVAILABLE"})
-            return
-        if not isinstance(request, dict):
-            self._json(400, {"authenticated": False, "detail": "INVALID_REQUEST_BODY"})
-            return
-        username = request.get("username")
-        password = request.get("password")
-        mfa_code = request.get("mfaCode") or None
-        if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
-            self._json(400, {"authenticated": False, "detail": "USERNAME_AND_PASSWORD_REQUIRED"})
-            return
-        if mfa_code is not None and not isinstance(mfa_code, str):
-            self._json(400, {"authenticated": False, "detail": "INVALID_MFA_CODE"})
-            return
-        try:
-            result = transport.login_with_credentials(username=username, password=password, mfa_code=mfa_code)
-        except Exception:
-            # Never let a transport-internal failure leak exception text
-            # (which could echo the submitted credentials in a traceback)
-            # back over the wire.
-            self._json(503, {"authenticated": False, "detail": "ROBINHOOD_LOGIN_INTERNAL_FAILURE"})
-            return
-        # A well-formed attempt that simply did not prove a session is a
-        # legitimate outcome, not a server error -- 200 either way, exactly
-        # like the durable-ambiguity convention above.
-        self._json(200, result)
-
-    def _robinhood_token(self, request: Any) -> None:
-        """Capture a Robinhood session from OAuth tokens (e.g. intercepted from
-        https://robinhood.com/oauth2/token/ or pasted from browser DevTools).
-
-        Supports multiple input shapes:
-        1. { "access_token": "...", "refresh_token": "...", "device_token": "...", "token_type": "Bearer" }
-        2. { "token": "..." } (Bearer string or JSON string)
-        3. { "tokenData": { "request": ..., "response": ... } } or { "request": ..., "response": ... }
-           (matching ai-trade-bot's ROBINHOOD_TOKEN_INTERCEPTED payload format)
-        4. Raw string or pasted JSON string
-        """
-        transport = self.server.engine.transport
-        if not hasattr(transport, "save_token_session"):
-            self._json(503, {"authenticated": False, "detail": "ROBINHOOD_TRANSPORT_UNAVAILABLE"})
-            return
-
-        if isinstance(request, str):
-            clean = request.strip()
-            if clean.startswith("{") and clean.endswith("}"):
-                try:
-                    request = json.loads(clean)
-                except Exception:
-                    request = {"access_token": clean}
-            else:
-                request = {"access_token": clean}
-
-        if not isinstance(request, dict):
-            self._json(400, {"authenticated": False, "detail": "INVALID_REQUEST_BODY"})
-            return
-
-        # Extract tokens from nested or flat payload
-        token_data = request.get("tokenData") if isinstance(request.get("tokenData"), dict) else request
-        req_part = token_data.get("request") if isinstance(token_data.get("request"), dict) else {}
-        resp_part = token_data.get("response") if isinstance(token_data.get("response"), dict) else {}
-
-        raw_access_token = (
-            resp_part.get("access_token")
-            or token_data.get("access_token")
-            or token_data.get("token")
-            or request.get("token")
-        )
-        if not isinstance(raw_access_token, str) or not raw_access_token.strip():
-            self._json(400, {"authenticated": False, "detail": "ACCESS_TOKEN_REQUIRED"})
-            return
-
-        access_token = _clean_token_input(raw_access_token)
-        if not access_token:
-            self._json(400, {"authenticated": False, "detail": "ACCESS_TOKEN_REQUIRED"})
-            return
-
-        refresh_token = resp_part.get("refresh_token") or token_data.get("refresh_token")
-        device_token = req_part.get("device_token") or resp_part.get("device_token") or token_data.get("device_token")
-        token_type = resp_part.get("token_type") or token_data.get("token_type") or "Bearer"
-
-        if refresh_token is not None and not isinstance(refresh_token, str):
-            refresh_token = str(refresh_token)
-        if device_token is not None and not isinstance(device_token, str):
-            device_token = str(device_token)
-        if token_type is not None and not isinstance(token_type, str):
-            token_type = str(token_type)
-
-        try:
-            result = transport.save_token_session(
-                access_token=access_token,
-                refresh_token=refresh_token,
-                device_token=device_token,
-                token_type=token_type or "Bearer",
-            )
-        except Exception:
-            self._json(503, {"authenticated": False, "detail": "ROBINHOOD_TOKEN_SAVE_FAILED"})
-            return
-
-        self._json(200, result)
 
     def _robinhood_logout(self, request: Any) -> None:  # noqa: ARG002
         transport = self.server.engine.transport
