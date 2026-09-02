@@ -236,7 +236,10 @@ def choose_strike_by_target_range(
     hi: Decimal,
     candidate_count: int,
     metric_by_strike: dict[Decimal, Decimal],
+    fallback_rule: str = "NEAREST_TO_RANGE",
 ) -> Decimal:
+    if fallback_rule not in {"NONE", "NEAREST_TO_RANGE"}:
+        raise SelectionError("FALLBACK_RULE_INVALID", "fallback_rule must be NONE or NEAREST_TO_RANGE")
     if not lo.is_finite() or not hi.is_finite() or lo <= 0 or hi <= 0 or lo > hi:
         raise SelectionError("TARGET_RANGE_BOUNDS_INVALID", "lo/hi must be finite, positive, and ordered")
     candidates = candidate_strikes(chain, spot=spot, right=right, count=candidate_count)
@@ -248,7 +251,15 @@ def choose_strike_by_target_range(
         raise SelectionError("TARGET_RANGE_NO_ELIGIBLE_STRIKE", "No candidate strike had a usable quote")
     target = (lo + hi) / 2
     in_range = [strike for strike in eligible if lo <= metric_by_strike[strike] <= hi]
-    pool = in_range if in_range else eligible
+    if fallback_rule == "NONE":
+        pool = in_range
+        if not pool:
+            raise SelectionError(
+                "TARGET_RANGE_NO_CANDIDATE_IN_RANGE",
+                "No candidate strike's target metric fell within the configured target range",
+            )
+    else:
+        pool = in_range if in_range else eligible
     return min(pool, key=lambda strike: abs(metric_by_strike[strike] - target))
 
 

@@ -268,6 +268,7 @@
             <nav class="settings-tabs" aria-label="Settings sections">
               <button class="settings-tab is-active" type="button" data-tab="profile">CONNECTION PROFILE</button>
               <button class="settings-tab" type="button" data-tab="robinhood">ROBINHOOD SESSION</button>
+              <button class="settings-tab" type="button" data-tab="strategy">STRATEGY PROFILES</button>
               <button class="settings-tab" type="button" data-tab="strike">STRIKE SELECTION</button>
               <button class="settings-tab" type="button" data-tab="management">TRADE MANAGEMENT</button>
               <button class="settings-tab" type="button" data-tab="scope">SCOPE &amp; LIMITS</button>
@@ -323,6 +324,70 @@
                 </div>
 
                 <p class="field-note">Saved directly to <code>~/.tokens/robinhood.pickle</code> (or <code>QT_RH_PICKLE_PATH</code>) using Python's standard serialization, matching the <code>ai-trade-bot</code> session architecture.</p>
+              </section>
+
+              <section class="settings-section" id="tab-strategy" hidden>
+                <div class="settings-section-title">
+                  <div>
+                    <h2>APP-OWNED STRATEGY PROFILES</h2>
+                    <small>TradingView identifies the setup. This profile owns strike, expiry, sizing, and entry guards.</small>
+                  </div>
+                  <span class="status-pill blocked" id="strategyProfilesPill">NOT CONFIGURED</span>
+                </div>
+
+                <div class="strategy-profile-toolbar">
+                  <label>Profile<select id="strategyProfileSelect" class="control"><option value="">No profiles configured</option></select></label>
+                  <button class="secondary" id="newStrategyProfile" type="button">NEW PROFILE</button>
+                </div>
+
+                <form id="strategyProfileForm" class="strategy-profile-form">
+                  <div class="strategy-form-section">
+                    <div class="strategy-form-heading">
+                      <div><strong>IDENTITY &amp; SCOPE</strong><span>Must match the alert exactly</span></div>
+                      <label class="strategy-enabled"><input id="strategyEnabled" type="checkbox" checked> ENABLED</label>
+                    </div>
+                    <div class="form-grid strategy-form-grid">
+                      <label>Strategy ID<input id="strategyId" class="control" maxlength="128" required placeholder="ema-breakout"></label>
+                      <label>Display name<input id="strategyName" class="control" maxlength="80" required placeholder="EMA breakout 0DTE"></label>
+                      <label>Symbols<input id="strategySymbols" class="control" required placeholder="SPY, QQQ"></label>
+                      <label>Option side<select id="strategyRight" class="control"><option value="BOTH">Calls &amp; puts</option><option value="C">Calls only</option><option value="P">Puts only</option></select></label>
+                    </div>
+                  </div>
+
+                  <div class="strategy-form-section">
+                    <div class="strategy-form-heading"><div><strong>CONTRACT SELECTION</strong><span>Applied by the app after alert validation</span></div></div>
+                    <div class="form-grid strategy-form-grid">
+                      <label>Target metric<select id="strategyMetric" class="control"><option value="DELTA">Delta</option><option value="PREMIUM">Premium</option></select></label>
+                      <label>Expiry<select id="strategyExpiryMode" class="control"><option value="ZERO_DTE">0DTE</option><option value="EXACT_DTE">Exact DTE</option></select></label>
+                      <label id="strategyTargetDteField" hidden>Target DTE<input id="strategyTargetDte" class="control" type="number" min="0" max="3650" step="1" value="0"></label>
+                      <label>Range low<input id="strategyRangeLo" class="control" inputmode="decimal" required value="0.35"></label>
+                      <label>Range high<input id="strategyRangeHi" class="control" inputmode="decimal" required value="0.45"></label>
+                      <label>Search window<input id="strategyWindowSize" class="control" type="number" min="1" max="50" step="1" required value="12"></label>
+                      <label>Out-of-range fallback<select id="strategyFallback" class="control"><option value="NONE">Block the trade</option><option value="NEAREST_TO_RANGE">Use nearest candidate</option></select></label>
+                    </div>
+                  </div>
+
+                  <div class="strategy-form-section">
+                    <div class="strategy-form-heading"><div><strong>ENTRY GUARDS &amp; SIZING</strong><span>Any failed limit blocks submission</span></div></div>
+                    <div class="form-grid strategy-form-grid">
+                      <label>Quote max age (sec)<input id="strategyQuoteMaxAge" class="control" inputmode="decimal" required value="5"></label>
+                      <label>Max spread ($)<input id="strategyMaxSpreadDollars" class="control" inputmode="decimal" required value="0.25"></label>
+                      <label>Max spread (%)<input id="strategyMaxSpreadPercent" class="control" inputmode="decimal" required value="8"></label>
+                      <label>Premium cap / contract ($)<input id="strategyPremiumCap" class="control" inputmode="decimal" placeholder="Optional"></label>
+                      <label>Capital per trade ($)<input id="strategyCapital" class="control" inputmode="decimal" required value="2000"></label>
+                      <label>Maximum contracts<input id="strategyMaxContracts" class="control" type="number" min="1" max="10000" step="1" required value="5"></label>
+                    </div>
+                  </div>
+
+                  <div class="strategy-profile-status" aria-live="polite">
+                    <span class="strategy-dirty" id="strategyProfileDirty" hidden>UNSAVED CHANGES</span>
+                    <p class="field-note" id="strategyProfileNote">No profile is configured. TradingView entries remain blocked until one is saved and enabled.</p>
+                  </div>
+                  <div class="strategy-profile-actions">
+                    <button class="secondary danger-text" id="deleteStrategyProfile" type="button" disabled>DELETE</button>
+                    <button class="primary" id="saveStrategyProfile" type="submit">SAVE PROFILE</button>
+                  </div>
+                </form>
               </section>
 
               <section class="settings-section" id="tab-strike" hidden>
@@ -429,6 +494,21 @@
       </div>
     </div>
   </div>
+
+  <dialog id="coreProcessConfirmDialog" class="flatten-dialog" aria-labelledby="h-confirm-core-process">
+    <div class="panel-title">
+      <h2 class="panel-heading" id="h-confirm-core-process">PROTECTION INTERRUPTION WARNING</h2>
+      <button class="text-button" id="closeCoreProcessDialog" type="button">CLOSE ✕</button>
+    </div>
+    <div class="settings-body">
+      <p class="field-note" id="coreProcessConfirmSummary">Active positions detected.</p>
+      <p class="field-note flatten-warning"><strong>Robinhood does not provide native option stops or OCO. While the execution core is offline, the app cannot observe stop triggers, ratchet protection, or cancel sibling exits.</strong></p>
+      <div class="form-actions-buttons">
+        <button class="secondary" id="cancelCoreProcessAction" type="button">KEEP CORE RUNNING</button>
+        <button class="primary danger" id="confirmCoreProcessAction" type="button">STOP CORE</button>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="flattenConfirmDialog" class="flatten-dialog" aria-labelledby="h-confirm-flatten">
     <div class="panel-title">

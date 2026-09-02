@@ -208,6 +208,11 @@ export function parseAndValidatePayload(rawBody, {
   maxRiskHintContracts = 100,
   supportedSchemaVersion = LIVE_SCHEMA_VERSION,
   allowAtmOffsetStrikePolicy = true,
+  // App-owned strike policy: an alert is setup context only, so at the real
+  // ingress this is false and any selection field an alert tries to supply is
+  // refused outright. It stays true by default so direct callers and unit tests
+  // that exercise the legacy contract keep working.
+  allowAlertSelectionFields = true,
 } = {}) {
   if (!Number.isSafeInteger(maxRiskHintContracts) || maxRiskHintContracts < 1) {
     throw new TypeError('maxRiskHintContracts must be a positive integer');
@@ -266,11 +271,19 @@ export function parseAndValidatePayload(rawBody, {
   if (sentAtMs - nowMs > maxFutureSkewMs) fail('ALERT_FROM_FUTURE', 'Alert timestamp exceeds the accepted clock skew');
 
   if (Object.hasOwn(value, 'target_dte')) {
+    if (!allowAlertSelectionFields) {
+      fail('EXPIRY_POLICY_NOT_ALLOWED',
+        'target_dte is not accepted from TradingView; expiry is owned by the app strategy profile');
+    }
     if (!Number.isSafeInteger(value.target_dte) || value.target_dte < 0 || value.target_dte > 3650) {
       fail('INVALID_TARGET_DTE', 'target_dte must be an integer from 0 through 3650');
     }
   }
   if (Object.hasOwn(value, 'strike_policy')) {
+    if (!allowAlertSelectionFields) {
+      fail('STRIKE_POLICY_NOT_ALLOWED',
+        'strike_policy is not accepted from TradingView; strike selection is owned by the app strategy profile');
+    }
     const policyType = value.strike_policy && typeof value.strike_policy === 'object'
       ? value.strike_policy.type
       : undefined;
@@ -414,6 +427,7 @@ export class TradingViewWebhookIngress {
       maxFutureSkewMs: this.maxFutureSkewMs,
       maxRiskHintContracts: this.maxRiskHintContracts,
       allowAtmOffsetStrikePolicy: false,
+      allowAlertSelectionFields: false,
     });
     if (this.allowedTickers && !this.allowedTickers.has(payload.ticker)) {
       throw new WebhookError('SYMBOL_NOT_ALLOWED', 'ticker is not in the local TradingView allowlist', 400);

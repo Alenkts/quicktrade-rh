@@ -107,6 +107,9 @@ class CoreConfig:
     max_daily_losing_trades: int | None = None
     # How often the background reconciliation sweep re-runs (see __main__.py).
     reconciliation_interval_seconds: float = 45.0
+    # Robinhood has no broker-side option stop orders. Synthetic stops therefore
+    # need a latency budget independent of the heavier reconciliation sweep.
+    synthetic_stop_interval_seconds: float = 1.0
 
     def validate(self) -> None:
         _require_loopback(self.http_host, "HTTP host")
@@ -188,6 +191,8 @@ class CoreConfig:
             raise ValueError("strike_candidate_count must be from 1 through 50")
         if self.reconciliation_interval_seconds <= 0:
             raise ValueError("reconciliation_interval_seconds must be positive")
+        if self.synthetic_stop_interval_seconds <= 0:
+            raise ValueError("synthetic_stop_interval_seconds must be positive")
         if self.min_entry_premium < 0:
             raise ValueError("min_entry_premium must not be negative")
         if not 0 < self.max_entry_quote_drift_percent <= 1:
@@ -257,6 +262,7 @@ class CoreConfig:
                 if os.environ.get("QT_EXPECTED_CAPITAL_PER_TRADE_DOLLARS") else None
             ),
             reconciliation_interval_seconds=float(os.environ.get("QT_RECONCILE_INTERVAL_SECONDS", "45")),
+            synthetic_stop_interval_seconds=float(os.environ.get("QT_SYNTHETIC_STOP_INTERVAL_SECONDS", "1")),
             max_concurrent_positions=_optional_int("QT_MAX_CONCURRENT_POSITIONS"),
             daily_loss_limit_dollars=_optional_decimal("QT_DAILY_LOSS_LIMIT_DOLLARS"),
             max_daily_losing_trades=_optional_int("QT_MAX_DAILY_LOSING_TRADES"),

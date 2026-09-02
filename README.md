@@ -113,22 +113,19 @@ skip that click entirely, export `QT_AUTO_START_CORE=true` before `npm start`
 and the core comes up automatically once both listeners are bound.
 
 **Capturing a Robinhood session happens in the app, not a config file.** The
-same Settings dialog has a "ROBINHOOD SESSION" panel — paste your intercepted
-OAuth token JSON or Bearer access token, then press **SAVE & CONNECT TOKEN**.
-The core writes standard `~/.tokens/robinhood.pickle` (matching the
-`ai-trade-bot` session format) and immediately verifies the session via an
-account read. A 1-click browser DevTools console extractor snippet is provided
-directly in the UI for effortless capture from `robinhood.com`. Only Robinhood's
-own resulting session token is persisted, so you do not need to re-enter tokens
-on every restart. Direct credential login and `ROBINHOOD_USERNAME`/
-`ROBINHOOD_PASSWORD`/`ROBINHOOD_MFA` remain available as a legacy fallback.
-Connecting a session is only required for a *live* Robinhood connection —
-App-Simulated mode never needs it.
+same Settings dialog has a "ROBINHOOD SESSION" panel. Press **LAUNCH ROBINHOOD
+LOGIN WINDOW**, complete Robinhood authentication in the dedicated window, and
+allow the core to verify the resulting session with an account read. The app
+persists the resulting session at `~/.tokens/robinhood.pickle`; it does not
+accept pasted Bearer tokens or Robinhood credentials. Connecting a session is
+required only for a live Robinhood connection. App-Simulated mode never needs
+it and never contacts Robinhood.
 
-New app-managed alerts remain execution-ineligible until fills, commissions,
-partial-fill/cancel handling, and reconciliation are fully projected into the
-app. See "Live trading" in `docs/TRADINGVIEW_IMPLEMENTATION.md` for the exact
-live setup.
+Live execution remains fail-closed behind mode, enablement, account allowlist,
+session, reconciliation, and unresolved-submission gates. Because Robinhood has
+no option OCO or native option stops, keep the execution core running whenever
+an open position depends on synthetic protection. See
+`docs/PERFORMANCE_AND_PROTECTION.md` and `docs/RECOVERY_RUNBOOK.md`.
 
 ## Verify
 
@@ -140,6 +137,8 @@ npm run check
 See:
 
 - [Implementation and scope](docs/TRADINGVIEW_IMPLEMENTATION.md)
+- [Performance and synthetic protection](docs/PERFORMANCE_AND_PROTECTION.md)
+- [Recovery runbook](docs/RECOVERY_RUNBOOK.md)
 - [Tauri v2 macOS desktop](docs/TAURI_MACOS_DESKTOP.md)
 - [TradingView alert setup](docs/TRADINGVIEW_ALERT_SETUP.md)
 - [Requirement traceability](docs/REQUIREMENT_TRACEABILITY.md)

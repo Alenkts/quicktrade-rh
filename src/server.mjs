@@ -15,6 +15,12 @@ import {
   WebhookError,
 } from './tradingview/index.js';
 import { OperatorStore } from './operator/store.js';
+import {
+  StrategyProfileError,
+  matchStrategyProfile,
+  profileAuditSnapshot,
+  profileToSignalOverlay,
+} from './strategy/profiles.js';
 
 const SRC_DIR = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(join(SRC_DIR, '..'));
@@ -327,6 +333,25 @@ function coreManagementPolicy(policyId, snapshot = null) {
   return wire;
 }
 
+// Appends a strategy-profile decision to the alert's durable event log, and
+// reports whether the write landed. The caller decides what a failure means:
+// on the applied path the write happens before the broker call, so a failure
+// there is turned into a refusal rather than being swallowed -- an order nobody
+// can trace back to the policy that authorized it is worse than no order.
+function recordStrategyDecision(intentId, decision) {
+  try {
+    if (!Number.isSafeInteger(intentId)) throw new Error('a durable intent id is required');
+    store.recordStrategyDecision(intentId, decision);
+    return true;
+  } catch (cause) {
+    safeLogger.error?.('A strategy profile decision could not be recorded', {
+      intent_id: intentId ?? null,
+      reason: cause.message,
+    });
+    return false;
+  }
+}
+
 const brokerAdapter = {
   async placeTrade(request) {
     if (MODE !== 'core_execution') return { status: 'BLOCKED', code: 'CAPTURE_ONLY' };
@@ -343,6 +368,68 @@ const brokerAdapter = {
     // fields like managementPolicyId (a local lookup key, never part of the wire
     // contract) would otherwise reach the core and be rejected as unrecognized.
     const signal = { ...(request.signal || {}) };
+
+    // App-owned strategy profiles are the only authority for strike, expiry, and
+    // sizing on an alert-driven entry, now that the ingress refuses those fields
+    // from TradingView. This is deliberately fail-closed: with no matching
+    // enabled profile there is no policy at all, and submitting anyway would
+    // execute on defaults nobody chose, so the entry is refused instead.
+    //
+    // Manual entries are untouched. There the operator is present and picks the
+    // selection explicitly in the UI, so a profile is not what authorizes them.
+    //
+    // A TradingView-sourced close (anything other than OPEN_LONG_CALL/
+    // OPEN_LONG_PUT) must bypass this gate entirely. A close carries no strike,
+    // expiry, or sizing decision for a profile to authorize -- there is nothing
+    // here to gate on -- and the correlation/quantity/broker-evidence checks
+    // elsewhere on the close path are the real authorization for an exit. Gating
+    // closes on a strategy profile would mean a TradingView exit signal can
+    // never execute once the entry that opened it has no (or no longer has a)
+    // matching profile, which is a real regression, not a safety improvement.
+    // A general "is this an open" rule, not an enumeration of today's two
+    // open action strings -- matches the core's own _parse_request, which
+    // gates its open-only signal fields on `action.startswith("OPEN_")`.
+    // A future open-type action (e.g. a spread leg) is covered by
+    // construction instead of depending on this literal being kept in sync.
+    const isOpenAction = typeof signal.action === 'string' && signal.action.startsWith('OPEN_');
+    if (request.source === 'tradingview' && isOpenAction) {
+      let outcome;
+      try {
+        outcome = matchStrategyProfile(operatorStore.strategyProfiles(), {
+          strategy_id: signal.strategy_id,
+          ticker: signal.ticker,
+          action: signal.action,
+        });
+      } catch (cause) {
+        // A stored profile that no longer validates must not fall through to a
+        // permissive submit, so a load failure is itself a refusal.
+        const blocked = {
+          gate: 'GATE-002',
+          code: cause instanceof StrategyProfileError ? 'STRATEGY_PROFILE_INVALID' : 'STRATEGY_PROFILE_UNREADABLE',
+          message: cause.message,
+        };
+        recordStrategyDecision(request.intentId, { blocked });
+        return { status: 'BLOCKED', ...blocked };
+      }
+      if (outcome.blocked) {
+        recordStrategyDecision(request.intentId, { blocked: outcome.blocked });
+        return { status: 'BLOCKED', ...outcome.blocked };
+      }
+      // The overlay is applied last and wins over anything already on the
+      // signal, so no alert-supplied value can survive into the core request.
+      Object.assign(signal, profileToSignalOverlay(outcome.matched));
+      // Recorded before the broker call, so the policy that was in force stays
+      // reconstructable even when the submission outcome ends up ambiguous.
+      if (!recordStrategyDecision(request.intentId, { applied: profileAuditSnapshot(outcome.matched) })) {
+        return {
+          status: 'BLOCKED',
+          gate: 'GATE-002',
+          code: 'STRATEGY_AUDIT_UNWRITABLE',
+          message: 'The strategy profile audit record could not be written, so the entry was not submitted',
+        };
+      }
+    }
+
     if (!signal.capital_per_trade_dollars && (request.source === 'tradingview' || !request.source)) {
       const activeProfile = operatorStore.getSelectedProfile() || operatorStore.getProfile('robinhood-sim');
       const appCapital = activeProfile?.capitalPerTradeDollars || process.env.QT_CAPITAL_PER_TRADE_DOLLARS || null;
@@ -663,6 +750,12 @@ async function jsonBody(req, limit = 64 * 1024) {
 function operatorError(res, error) {
   if (error instanceof TypeError) {
     return json(res, 400, { code: 'INVALID_OPERATOR_REQUEST', message: error.message });
+  }
+  // A rejected strategy profile is an operator input problem, not a server
+  // fault, and its specific code (which field, which rule) is the whole point
+  // of the validator -- so it is surfaced rather than collapsed into a 500.
+  if (error instanceof StrategyProfileError) {
+    return json(res, 400, { code: error.code, message: error.message });
   }
   throw error;
 }
@@ -1981,6 +2074,55 @@ async function route(req, res) {
   if (url.pathname === '/api/management/defaults' && req.method === 'PUT') {
     try {
       return json(res, 200, await Promise.resolve(operatorStore.updateManagementDefaults(await jsonBody(req))));
+    } catch (error) {
+      return operatorError(res, error);
+    }
+  }
+
+  // Strategy profiles: the operator surface for the policy that authorizes
+  // alert-driven entries. Reads and writes use the same snake_case shape the
+  // validator accepts, so what the UI edits is exactly what is stored.
+  if (url.pathname === '/api/strategy-profiles' && req.method === 'GET') {
+    return json(res, 200, { profiles: operatorStore.strategyProfileInputs() });
+  }
+
+  // Whole-set replacement, so removing a profile is expressible and the stored
+  // set is never left half-updated.
+  if (url.pathname === '/api/strategy-profiles' && req.method === 'PUT') {
+    try {
+      const body = await jsonBody(req);
+      if (!Array.isArray(body?.profiles)) {
+        throw new TypeError('Body must be an object with a profiles array');
+      }
+      operatorStore.replaceStrategyProfiles(body.profiles);
+      return json(res, 200, { profiles: operatorStore.strategyProfileInputs() });
+    } catch (error) {
+      return operatorError(res, error);
+    }
+  }
+
+  if (url.pathname === '/api/strategy-profiles' && req.method === 'POST') {
+    try {
+      const body = await jsonBody(req);
+      // The store validates before its atomic write. Pass the public snake_case
+      // shape through unchanged; the normalized camelCase object is internal.
+      operatorStore.upsertStrategyProfile(body);
+      return json(res, 200, { profiles: operatorStore.strategyProfileInputs() });
+    } catch (error) {
+      return operatorError(res, error);
+    }
+  }
+
+  if (url.pathname.startsWith('/api/strategy-profiles/') && req.method === 'DELETE') {
+    const strategyId = decodeURIComponent(url.pathname.slice('/api/strategy-profiles/'.length));
+    try {
+      if (operatorStore.deleteStrategyProfile(strategyId) === null) {
+        return json(res, 404, {
+          code: 'STRATEGY_PROFILE_NOT_FOUND',
+          message: `No strategy profile is configured for strategy_id ${strategyId}`,
+        });
+      }
+      return json(res, 200, { profiles: operatorStore.strategyProfileInputs() });
     } catch (error) {
       return operatorError(res, error);
     }

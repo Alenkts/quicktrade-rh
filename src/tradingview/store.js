@@ -660,6 +660,29 @@ export class TradingViewStore {
     }));
   }
 
+  // Durable record of which app-owned strategy profile authorized an entry, or
+  // why one was refused. finishSubmission carries a single error code, which is
+  // not enough to reconstruct either the refusal reason or the policy actually
+  // in force at submission time, so the profile decision is appended as its own
+  // event on the same intent. Written before the broker call for an applied
+  // profile, so the evidence exists even if the submission outcome is ambiguous.
+  recordStrategyDecision(intentId, { applied = null, blocked = null } = {}) {
+    if (!applied && !blocked) {
+      throw new TypeError('A strategy decision must carry either an applied profile or a blocked outcome');
+    }
+    if (applied && blocked) {
+      throw new TypeError('A strategy decision cannot be both applied and blocked');
+    }
+    this.#event(
+      intentId,
+      applied ? 'STRATEGY_PROFILE_APPLIED' : 'STRATEGY_PROFILE_BLOCKED',
+      applied
+        ? { profile: applied }
+        : { gate: blocked.gate, code: blocked.code, message: blocked.message },
+    );
+    return this.getIntent(intentId);
+  }
+
   recordSecurityEvent({ source, eventType = 'WEBHOOK_REJECTED', code, details = {} }) {
     const occurredAt = asIso(this.clock);
     this.db.prepare(`

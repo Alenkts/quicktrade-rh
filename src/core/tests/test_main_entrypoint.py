@@ -16,7 +16,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from quickytrade_core.__main__ import _load_env_file  # noqa: F401 -- _main imported to prove the module loads cleanly
+from quickytrade_core.__main__ import (
+    _load_env_file,
+    _run_synthetic_stop_supervision,
+)
 
 
 class LoadEnvFilePathResolutionTests(unittest.TestCase):
@@ -88,6 +91,32 @@ class LoadEnvFileParsingTests(unittest.TestCase):
         path = self._write_env("QT_TEST_PRESET=from-dot-env-file\n")
         _load_env_file(path)
         self.assertEqual(os.environ["QT_TEST_PRESET"], "from-real-shell-export")
+
+
+class SyntheticStopSchedulingTests(unittest.TestCase):
+    def test_supervisor_uses_its_own_fast_interval(self):
+        class StopAfterOneSweep:
+            def __init__(self):
+                self.waits = []
+
+            def wait(self, interval):
+                self.waits.append(interval)
+                return len(self.waits) > 1
+
+        class Engine:
+            def __init__(self):
+                self.sweeps = 0
+
+            def run_synthetic_stop_supervisor(self):
+                self.sweeps += 1
+                return {"evaluated": 0, "fired": 0, "blocked": 0}
+
+        stopping = StopAfterOneSweep()
+        engine = Engine()
+        _run_synthetic_stop_supervision(engine, stopping, 0.75)
+
+        self.assertEqual([0.75, 0.75], stopping.waits)
+        self.assertEqual(1, engine.sweeps)
 
 
 if __name__ == "__main__":

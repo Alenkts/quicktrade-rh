@@ -228,6 +228,12 @@ before(async () => {
   // Force an immediate core readiness check rather than waiting out the
   // background ~2s drainTimer tick, so tests aren't flaky/slow.
   await fetch(`${base}/api/tradingview/runtime?refresh=1`);
+  // The Gate 1 tests below (and others) send an OPEN_LONG_CALL/OPEN_LONG_PUT
+  // for strategy_id "gate-strategy"/QQQ, which now requires an app-owned
+  // strategy profile to authorize the entry -- configure one up front so
+  // those tests keep exercising core reachability rather than the profile
+  // gate itself.
+  await setStrategyProfiles([gateStrategyProfile()]);
 });
 
 after(async () => {
@@ -731,6 +737,40 @@ async function alertStatus(alertId) {
   return (body.items || []).find((item) => item.alertId === alertId) || null;
 }
 
+// Whole-set replacement of the app-owned strategy profiles, via the same
+// operator API route `src/ui/app.js` uses -- so these tests set up profile
+// state exactly the way an operator would, not by poking the store directly.
+async function setStrategyProfiles(profiles) {
+  const response = await fetch(`${base}/api/strategy-profiles`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ profiles }),
+  });
+  assert.equal(response.status, 200, `expected the strategy-profiles PUT to succeed: ${await response.text()}`);
+}
+
+function gateStrategyProfile(overrides = {}) {
+  return {
+    strategy_id: 'gate-strategy',
+    name: 'Gate test profile',
+    enabled: true,
+    symbol_scope: ['QQQ'],
+    right: 'BOTH',
+    expiry_mode: 'ZERO_DTE',
+    resolution_mode: 'TARGET_RANGE',
+    target_metric: 'PREMIUM',
+    target_range: { lo: '0.80', hi: '1.60' },
+    window_size: 8,
+    quote_max_age_seconds: '5',
+    max_option_spread_dollars: '0.10',
+    max_option_spread_percent: '8',
+    capital_per_trade: '2000',
+    max_contracts: 10,
+    fallback_rule: 'NONE',
+    ...overrides,
+  };
+}
+
 // Gate 1. This is the regression test for C3: server.mjs called
 // operatorStore.getSelectedProfile() on every TradingView-sourced submission,
 // and the method did not exist. The resulting TypeError was classified as
@@ -792,6 +832,62 @@ test('an ambiguous submission clears from attention-risks once the core reconcil
   assert.equal(resolved.status, 'SUBMITTED', 'the alert record itself should now reflect the true outcome');
 
   fakeCore.state.submissionOutcomes.delete(`tradingview:${alert.alert_id}`);
+});
+
+// Regression test for the close-action strategy-profile-gate bug: closes
+// carry no strike/expiry/sizing for a profile to authorize, so a
+// TradingView-sourced CLOSE_LONG_CALL/CLOSE_LONG_PUT must reach submission
+// even with zero strategy profiles configured -- proving a close never
+// requires one, unlike an open.
+test('a TradingView close bypasses the strategy-profile gate even with zero profiles configured', async () => {
+  await setStrategyProfiles([]);
+  try {
+    const alert = tradingViewAlert({
+      action: 'CLOSE_LONG_CALL',
+      strategy_id: 'no-profile-configured-for-this-close',
+      entry_alert_id: `gate-QQQ-C-${randomUUID()}`,
+    });
+    const accepted = await fetch(`${ingressBase}/webhooks/tradingview`, signedWebhook(alert));
+    assert.equal(accepted.status, 202);
+
+    let status = null;
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      status = await alertStatus(alert.alert_id);
+      if (status && status.status !== 'READY' && status.status !== 'PROCESSING') break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(status, 'expected the alert to be durably recorded');
+    assert.equal(status.status, 'SUBMITTED');
+    assert.notEqual(status.order?.errorCode, 'STRATEGY_ACTION_NOT_EXECUTABLE');
+  } finally {
+    await setStrategyProfiles([gateStrategyProfile()]); // restore for subsequent tests.
+  }
+});
+
+// The counterpart to the above: an open must still be refused with no
+// matching strategy profile -- the close-path fix must not have loosened the
+// entry gate too.
+test('a TradingView open is still blocked with no matching strategy profile', async () => {
+  await setStrategyProfiles([]);
+  try {
+    const alert = tradingViewAlert({ action: 'OPEN_LONG_CALL', strategy_id: 'no-profile-configured-for-this-open' });
+    const accepted = await fetch(`${ingressBase}/webhooks/tradingview`, signedWebhook(alert));
+    assert.equal(accepted.status, 202);
+
+    let status = null;
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      status = await alertStatus(alert.alert_id);
+      if (status && status.status !== 'READY' && status.status !== 'PROCESSING') break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(status, 'expected the alert to be durably recorded');
+    assert.equal(status.status, 'BLOCKED');
+    assert.equal(status.order?.errorCode, 'STRATEGY_PROFILE_NOT_FOUND');
+  } finally {
+    await setStrategyProfiles([gateStrategyProfile()]); // restore for subsequent tests.
+  }
 });
 
 // Gate 6 (H8). An alert accepted while the core was unavailable must not be

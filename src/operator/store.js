@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
+import {
+  StrategyProfileError,
+  normalizeStrategyProfile,
+  serializeStrategyProfile,
+} from '../strategy/profiles.js';
+
 export const MANAGEMENT_MODES = Object.freeze([
   'APP_MANAGED',
   'USER_MANAGED',
@@ -202,6 +208,13 @@ function validateTransitions(transitions, targets) {
  * manual trade proposals, and audit logs of blocked operator actions.
  */
 export class OperatorStore {
+  // In-memory cache of the normalized strategy-profile list. `placeTrade`
+  // calls strategyProfiles() on every single TradingView alert; profiles only
+  // change through the write methods below, which invalidate this. Avoids a
+  // synchronous SQLite read + JSON.parse + full re-validation of every stored
+  // profile on the front of every alert's submission path.
+  #strategyProfilesCache = null;
+
   /**
    * @param {string} [path] SQLite database path, defaults to in-memory ':memory:'
    */
@@ -388,6 +401,11 @@ export class OperatorStore {
       INSERT INTO operator_settings (key,value_json,updated_at) VALUES (?,?,?)
       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at
     `).run(key, setting(value), nowIso());
+    // Any write to this key -- not just through replaceStrategyProfiles --
+    // must invalidate the strategyProfiles() cache, or a write made this way
+    // (a test harness, a future migration) would be masked by a stale cached
+    // list for the rest of this process's life.
+    if (key === 'strategy_profiles') this.#strategyProfilesCache = null;
     return value;
   }
 
@@ -503,6 +521,112 @@ export class OperatorStore {
       managementProfileId: value.tradingviewManagementProfileId,
     });
     return this.managementDefaults();
+  }
+
+  // Strategy profiles live in operator_settings alongside the other
+  // operator-editable policy documents rather than in a wide column-per-field
+  // table. The whole set is rewritten atomically, and normalizeStrategyProfile
+  // stays the single validator, so there is no second schema to drift out of
+  // step with it. There is deliberately no seeded default: an empty set means
+  // no alert-driven strategy is authorized yet, which is the fail-closed
+  // starting state rather than a permissive one.
+  strategyProfileInputs() {
+    return this.getSetting('strategy_profiles') || [];
+  }
+
+  // Re-validates on first read after this process starts or after this app
+  // itself last wrote the set, so a row edited outside the app (or written by
+  // an older build with a different field set) is refused before reaching the
+  // submission path. A row that fails to normalize is skipped rather than
+  // thrown for the whole set -- the alternative would let one malformed
+  // profile block every alert-driven entry for every OTHER, unrelated,
+  // still-valid strategy, which is a worse outage than refusing just the one
+  // broken strategy_id (its own alerts still fail closed via
+  // STRATEGY_PROFILE_NOT_FOUND once it's excluded here).
+  //
+  // The result is cached in memory (see #strategyProfilesCache) since this is
+  // called on every TradingView alert; a hand-edit of the underlying SQLite
+  // row made directly, without going through this app, while the process is
+  // already running is only picked up on the next app-driven write or
+  // restart, not on the very next alert.
+  strategyProfiles() {
+    if (this.#strategyProfilesCache !== null) return this.#strategyProfilesCache;
+    const profiles = [];
+    for (const input of this.strategyProfileInputs()) {
+      try {
+        profiles.push(normalizeStrategyProfile(input));
+      } catch (error) {
+        console.error(
+          `Stored strategy profile ${input?.strategy_id ?? '(unknown id)'} failed validation and was `
+          + `excluded from matching: ${error.message}`,
+        );
+      }
+    }
+    this.#strategyProfilesCache = profiles;
+    return profiles;
+  }
+
+  strategyProfile(strategyId) {
+    return this.strategyProfiles().find((profile) => profile.strategyId === strategyId) || null;
+  }
+
+  replaceStrategyProfiles(inputs) {
+    if (!Array.isArray(inputs)) throw new TypeError('strategy profiles must be an array');
+    const seen = new Set();
+    const normalized = [];
+    for (const input of inputs) {
+      const profile = normalizeStrategyProfile(input);
+      // Two rows sharing a strategy_id would make matching ambiguous for every
+      // alert on that strategy, so it is rejected at write time rather than
+      // being discovered as a blocked submission later.
+      if (seen.has(profile.strategyId)) {
+        throw new StrategyProfileError(
+          'DUPLICATE_PROFILE_ID',
+          `More than one strategy profile uses strategy_id ${profile.strategyId}`,
+        );
+      }
+      seen.add(profile.strategyId);
+      normalized.push(profile);
+    }
+    this.setSetting('strategy_profiles', normalized.map((profile) => serializeStrategyProfile(profile)));
+    this.#strategyProfilesCache = null;
+    return normalized;
+  }
+
+  // Only rows that still normalize are kept when rebuilding the set around an
+  // edit or delete. An unrelated stored row that no longer validates must
+  // never block writing this change -- an operator fixing/removing profile A
+  // must not be told the write failed because of unrelated profile B; B is
+  // dropped from the stored set here rather than resurrected as an ongoing
+  // write-lockout (it was already excluded from matching by strategyProfiles()
+  // above, so this does not change which alerts it could authorize).
+  #keptStrategyProfileInputs(excludeStrategyId) {
+    const kept = [];
+    for (const existing of this.strategyProfileInputs()) {
+      if (existing.strategy_id === excludeStrategyId) continue;
+      try {
+        normalizeStrategyProfile(existing);
+        kept.push(existing);
+      } catch (error) {
+        console.error(
+          `Stored strategy profile ${existing?.strategy_id ?? '(unknown id)'} failed validation and was `
+          + `dropped while writing an unrelated change: ${error.message}`,
+        );
+      }
+    }
+    return kept;
+  }
+
+  upsertStrategyProfile(input) {
+    const incoming = normalizeStrategyProfile(input);
+    const kept = this.#keptStrategyProfileInputs(incoming.strategyId);
+    return this.replaceStrategyProfiles([...kept, serializeStrategyProfile(incoming)]);
+  }
+
+  deleteStrategyProfile(strategyId) {
+    const before = this.strategyProfileInputs();
+    if (!before.some((existing) => existing.strategy_id === strategyId)) return null;
+    return this.replaceStrategyProfiles(this.#keptStrategyProfileInputs(strategyId));
   }
 
   tradingViewOwnership() {

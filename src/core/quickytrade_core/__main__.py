@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from pathlib import Path
 
 from .config import CoreConfig
@@ -48,8 +49,7 @@ def _run_periodic_reconciliation(
     stopping: threading.Event,
     interval_seconds: float,
 ) -> None:
-    """Background reconciliation + protection + transition sweep, on the same
-    interval and the same thread."""
+    """Background broker reconciliation, protection, and transition sweep."""
     while not stopping.wait(interval_seconds):
         try:
             if hasattr(transport, "reconcile"):
@@ -68,18 +68,6 @@ def _run_periodic_reconciliation(
                 )
         except Exception:
             logger.exception("Protection-leg reconciliation failed; will retry next interval")
-        try:
-            # Robinhood has no option stop order, so every stop-loss leg is a
-            # synthetic (app-held) trigger. This pass is the entire stop
-            # mechanism.
-            synthetic = engine.run_synthetic_stop_supervisor()
-            if synthetic["fired"] or synthetic["blocked"]:
-                logger.warning(
-                    "Synthetic stop supervisor: %d evaluated, %d fired, %d blocked/unresolved",
-                    synthetic["evaluated"], synthetic["fired"], synthetic["blocked"],
-                )
-        except Exception:
-            logger.exception("Synthetic stop supervision failed; will retry next interval")
         try:
             stale_entries = engine.stale_working_entries()
             if stale_entries:
@@ -108,6 +96,29 @@ def _run_periodic_reconciliation(
                 logger.exception(
                     "Transition sweep failed for correlation_id %s; will retry next interval", correlation_id
                 )
+
+
+def _run_synthetic_stop_supervision(
+    engine: ExecutionEngine,
+    stopping: threading.Event,
+    interval_seconds: float,
+) -> None:
+    """Evaluate app-held stop triggers on their own low-latency cadence.
+
+    Reconciliation can perform several Robinhood reads and is intentionally
+    much slower. Coupling stops to that sweep made the worst-case detection
+    delay roughly the full reconciliation interval plus sweep duration.
+    """
+    while not stopping.wait(interval_seconds):
+        try:
+            synthetic = engine.run_synthetic_stop_supervisor()
+            if synthetic["fired"] or synthetic["blocked"]:
+                logger.warning(
+                    "Synthetic stop supervisor: %d evaluated, %d fired, %d blocked/unresolved",
+                    synthetic["evaluated"], synthetic["fired"], synthetic["blocked"],
+                )
+        except Exception:
+            logger.exception("Synthetic stop supervision failed; will retry next interval")
 
 
 def _configure_logging() -> None:
@@ -180,6 +191,7 @@ def main() -> None:
     server: CoreHttpServer | None = None
     stopping = threading.Event()
     reconciliation_thread: threading.Thread | None = None
+    synthetic_stop_thread: threading.Thread | None = None
     try:
         transport.start()
         engine = ExecutionEngine(
@@ -207,12 +219,25 @@ def main() -> None:
             daemon=True,
         )
         reconciliation_thread.start()
+        synthetic_stop_thread = threading.Thread(
+            target=_run_synthetic_stop_supervision,
+            args=(engine, stopping, config.synthetic_stop_interval_seconds),
+            name="quickytrade-synthetic-stops",
+            daemon=True,
+        )
+        synthetic_stop_thread.start()
 
         server.serve_forever(poll_interval=0.25)
     finally:
         stopping.set()
+        # A shared 5-second deadline for both joins, not 5 seconds each --
+        # two threads to join no longer means twice the worst-case shutdown
+        # stall if one of them is hung on a slow broker call.
+        shutdown_deadline = time.monotonic() + 5
         if reconciliation_thread is not None:
-            reconciliation_thread.join(timeout=5)
+            reconciliation_thread.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
+        if synthetic_stop_thread is not None:
+            synthetic_stop_thread.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
         if server is not None:
             server.server_close()
         transport.stop()
@@ -221,4 +246,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

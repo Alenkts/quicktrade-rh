@@ -89,7 +89,7 @@ from quickytrade_core.domain import (
     Readiness,
     WorkingOrder,
 )
-from quickytrade_core.engine import ExecutionEngine
+from quickytrade_core.engine import ExecutionBlocked, ExecutionEngine
 from quickytrade_core.execution_ledger import ExecutionLedger
 from quickytrade_core.http_service import _Handler
 from quickytrade_core.registry import SubmissionRegistry
@@ -146,6 +146,7 @@ class FakeTransport:
         self.underlying_quote = Quote(Decimal("100.20"), Decimal("100.30"), NOW, "LIVE")
         self.option_quote = Quote(Decimal("1.00"), Decimal("1.03"), NOW, "LIVE")
         self.option_quotes_by_strike: dict[Decimal, Quote] | None = None
+        self.option_quote_calls = 0
         self.rules = (PriceIncrement(Decimal("0"), Decimal("0.05")),)
         self.position_rows: list[Position] = []
         self.order_rows: list[WorkingOrder] = []
@@ -178,6 +179,7 @@ class FakeTransport:
     def quote(self, contract):
         if contract.sec_type == "STK":
             return self.underlying_quote
+        self.option_quote_calls += 1
         if self.option_quotes_by_strike is not None:
             return self.option_quotes_by_strike.get(contract.strike, self.option_quote)
         return self.option_quote
@@ -368,6 +370,14 @@ class ExecutionTests(unittest.TestCase):
         result = self.engine.execute(target_range_request("tv-target-range-premium"))
         self.assertEqual("SUBMITTED", result.status)
         self.assertEqual(Decimal("103"), self.transport.placed[0].contract.strike)
+        # Three candidate quotes plus one mandatory final pre-submit revalidation.
+        # The selected candidate quote is reused for sizing rather than fetched
+        # a redundant third time.
+        self.assertEqual(4, self.transport.option_quote_calls)
+        # Three candidate quotes plus one mandatory final pre-submit revalidation.
+        # The selected candidate quote is reused for sizing rather than fetched
+        # a redundant third time.
+        self.assertEqual(4, self.transport.option_quote_calls)
 
     # SEL-004: when no candidate's metric falls inside the configured range,
     # selection falls back to the eligible candidate closest to the midpoint.
@@ -440,6 +450,170 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual("PREVIEW_READY", manual_preview.status)
         self.assertEqual(tv_preview.body["localSymbol"], manual_preview.body["localSymbol"])
         self.assertEqual([], self.transport.placed)
+
+    # --- Per-request strike_policy overrides (JS "strategy profile" wire contract) ---
+
+    # A per-request target_metric override (DELTA) must be honored over the
+    # engine's configured global metric (PREMIUM), and must select a
+    # genuinely different contract than the global metric would have picked
+    # from the identical chain/quotes -- not merely parse without error.
+    def test_target_range_override_metric_selects_differently_than_global_metric(self):
+        self.transport.option_quotes_by_strike = {
+            Decimal("100"): Quote(Decimal("0.40"), Decimal("0.45"), NOW, "LIVE", delta=Decimal("0.55")),
+            Decimal("101"): Quote(Decimal("1.00"), Decimal("1.03"), NOW, "LIVE", delta=Decimal("0.30")),
+            Decimal("103"): Quote(Decimal("2.20"), Decimal("2.30"), NOW, "LIVE", delta=Decimal("0.10")),
+        }
+        # Uses preview() rather than execute(), like the existing
+        # test_target_range_delta_metric_selects_differently_than_premium --
+        # preview never claims/reserves exposure, so both calls can run
+        # against the same symbol/right without a duplicate-exposure block.
+        # Sanity check: this engine's configured global metric is PREMIUM and
+        # would pick strike 103 from these quotes (see
+        # test_target_range_premium_metric_prefers_in_range_candidate_closest_to_midpoint).
+        global_preview = self.engine.preview(target_range_request("tv-target-range-override-baseline"))
+        self.assertEqual("PREVIEW_READY", global_preview.status)
+        self.assertIn("QQQ OPT C 103", global_preview.body["localSymbol"])
+
+        overridden_request = target_range_request("tv-target-range-override-delta")
+        overridden_request["signal"]["strike_policy"] = {
+            "type": "TARGET_RANGE",
+            "target_metric": "DELTA",
+            "target_range": {"lo": "0.25", "hi": "0.35"},
+            "candidate_count": 5,
+            "fallback_rule": "NEAREST_TO_RANGE",
+        }
+        overridden_preview = self.engine.preview(overridden_request)
+        self.assertEqual("PREVIEW_READY", overridden_preview.status)
+        self.assertIn("QQQ OPT C 101", overridden_preview.body["localSymbol"])
+        self.assertEqual([], self.transport.placed)
+
+    # fallback_rule NONE must block rather than silently fall back to the
+    # nearest-eligible candidate when nothing is in range.
+    def test_target_range_fallback_rule_none_blocks_when_nothing_in_range(self):
+        # All three mids sit above the requested 1.00-2.50 range.
+        self.transport.option_quotes_by_strike = {
+            Decimal("100"): Quote(Decimal("2.95"), Decimal("3.05"), NOW, "LIVE"),
+            Decimal("101"): Quote(Decimal("3.45"), Decimal("3.55"), NOW, "LIVE"),
+            Decimal("103"): Quote(Decimal("4.15"), Decimal("4.25"), NOW, "LIVE"),
+        }
+        request = target_range_request("tv-target-range-fallback-none")
+        request["signal"]["strike_policy"] = {
+            "type": "TARGET_RANGE",
+            "target_metric": "PREMIUM",
+            "target_range": {"lo": "1.00", "hi": "2.50"},
+            "candidate_count": 5,
+            "fallback_rule": "NONE",
+        }
+        result = self.engine.execute(request)
+        self.assertEqual("BLOCKED", result.status)
+        self.assertEqual("TARGET_RANGE_NO_CANDIDATE_IN_RANGE", result.body["code"])
+        self.assertEqual([], self.transport.placed)
+
+    # The existing NEAREST_TO_RANGE-with-no-override test above
+    # (test_target_range_falls_back_to_nearest_when_none_in_range) is left
+    # unchanged and still passes, confirming the implicit default is preserved.
+
+    def test_target_range_partial_override_bundle_is_rejected(self):
+        # Malformed strike_policy shape is rejected by _parse_request itself
+        # (like every other request-shape violation in this suite), which
+        # raises ExecutionBlocked directly rather than returning a BLOCKED
+        # ExecutionResult.
+        request = target_range_request("tv-target-range-partial-bundle")
+        request["signal"]["strike_policy"] = {
+            "type": "TARGET_RANGE",
+            "target_metric": "DELTA",
+            # target_range, candidate_count, and fallback_rule deliberately omitted.
+        }
+        with self.assertRaises(ExecutionBlocked) as ctx:
+            self.engine.execute(request)
+        self.assertEqual("STRIKE_POLICY_INVALID", ctx.exception.code)
+        self.assertEqual([], self.transport.placed)
+
+    # A per-request max_contract_premium_dollars lower than the engine's
+    # global cap must block a trade the global alone would have allowed.
+    def test_target_range_override_premium_cap_lower_than_global_blocks(self):
+        self.transport.option_quotes_by_strike = {
+            Decimal("100"): Quote(Decimal("4.00"), Decimal("4.05"), NOW, "LIVE"),
+            Decimal("101"): Quote(Decimal("4.00"), Decimal("4.05"), NOW, "LIVE"),
+            Decimal("103"): Quote(Decimal("4.00"), Decimal("4.05"), NOW, "LIVE"),
+        }
+        # The overridden (blocking) call runs first so it never reserves
+        # local exposure -- letting the baseline call afterwards prove the
+        # global cap alone would have allowed this trade, without the two
+        # calls colliding on duplicate-exposure reservation for the same
+        # symbol/right.
+        overridden_request = target_range_request("tv-premium-override-lower")
+        overridden_request["signal"]["strike_policy"] = {
+            "type": "TARGET_RANGE",
+            "max_contract_premium_dollars": "300",
+        }
+        overridden_result = self.engine.execute(overridden_request)
+        self.assertEqual("BLOCKED", overridden_result.status)
+        self.assertEqual("PREMIUM_LIMIT_EXCEEDED", overridden_result.body["code"])
+
+        # This engine's global max_contract_premium_dollars is the CoreConfig
+        # default of $500; a one-contract marketable limit here (~$4.10 * 100
+        # = ~$410) passes under the global cap alone.
+        baseline_request = target_range_request("tv-premium-override-baseline")
+        baseline_result = self.engine.execute(baseline_request)
+        self.assertEqual("SUBMITTED", baseline_result.status)
+
+    # The inverse: an override cap higher than the global allows a trade the
+    # global alone would have blocked.
+    def test_target_range_override_premium_cap_higher_than_global_allows(self):
+        self.transport.option_quotes_by_strike = {
+            Decimal("100"): Quote(Decimal("6.00"), Decimal("6.05"), NOW, "LIVE"),
+            Decimal("101"): Quote(Decimal("6.00"), Decimal("6.05"), NOW, "LIVE"),
+            Decimal("103"): Quote(Decimal("6.00"), Decimal("6.05"), NOW, "LIVE"),
+        }
+        baseline_request = target_range_request("tv-premium-override-global-blocked")
+        baseline_result = self.engine.execute(baseline_request)
+        self.assertEqual("BLOCKED", baseline_result.status)
+        self.assertEqual("PREMIUM_LIMIT_EXCEEDED", baseline_result.body["code"])
+
+        overridden_request = target_range_request("tv-premium-override-higher")
+        overridden_request["signal"]["strike_policy"] = {
+            "type": "TARGET_RANGE",
+            "max_contract_premium_dollars": "1000",
+        }
+        overridden_result = self.engine.execute(overridden_request)
+        self.assertEqual("SUBMITTED", overridden_result.status)
+
+    # Regression: a per-request override must never leak into the engine's
+    # shared live state and affect a later, override-free request. This is
+    # the test that would catch someone "fixing" this by mutating
+    # self._live_max_contract_premium_dollars instead of threading a
+    # call-scoped value through _prepare_open/_verify_option_spread.
+    def test_target_range_override_does_not_leak_into_a_later_request(self):
+        # All four listed strikes (including 99, the only put-side candidate
+        # besides 100) are quoted equally wide so the subsequent OPEN_LONG_PUT
+        # regression check below exercises the identical expensive premium,
+        # not a cheaper strike the put side happens to also consider.
+        self.transport.option_quotes_by_strike = {
+            Decimal("99"): Quote(Decimal("6.00"), Decimal("6.05"), NOW, "LIVE"),
+            Decimal("100"): Quote(Decimal("6.00"), Decimal("6.05"), NOW, "LIVE"),
+            Decimal("101"): Quote(Decimal("6.00"), Decimal("6.05"), NOW, "LIVE"),
+            Decimal("103"): Quote(Decimal("6.00"), Decimal("6.05"), NOW, "LIVE"),
+        }
+        overridden_request = target_range_request("tv-premium-leak-override")
+        overridden_request["signal"]["strike_policy"] = {
+            "type": "TARGET_RANGE",
+            "max_contract_premium_dollars": "1000",
+        }
+        overridden_result = self.engine.execute(overridden_request)
+        self.assertEqual("SUBMITTED", overridden_result.status)
+
+        # Same engine instance, same wide quote, but a subsequent request
+        # supplies no strike_policy override at all -- the original $500
+        # global cap must still apply exactly as if the override request had
+        # never happened. OPEN_LONG_PUT (rather than reusing the call side
+        # from the first request) avoids colliding with the first request's
+        # own still-unreconciled local exposure reservation, keeping this a
+        # clean test of premium-cap leakage rather than duplicate exposure.
+        plain_request = target_range_request("tv-premium-leak-plain", action="OPEN_LONG_PUT")
+        plain_result = self.engine.execute(plain_request)
+        self.assertEqual("BLOCKED", plain_result.status)
+        self.assertEqual("PREMIUM_LIMIT_EXCEEDED", plain_result.body["code"])
 
     # CTR-008 / ORD-004: capped marketable price is rounded to a broker tick.
     def test_marketable_limit_respects_tick_and_slippage_cap(self):

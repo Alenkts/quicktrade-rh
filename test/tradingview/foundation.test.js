@@ -30,8 +30,8 @@ function payload(overrides = {}) {
     strategy_version: '2.1.0',
     action: 'OPEN_LONG_CALL',
     ticker: 'SPY',
-    target_dte: 0,
-    strike_policy: { type: 'TARGET_RANGE' },
+    // No target_dte / strike_policy: expiry and strike selection are owned by
+    // the app strategy profile and the ingress refuses them from an alert.
     risk_hint: { max_contracts: 2 },
     exit_policy_id: 'standard-bracket-v1',
     ...overrides,
@@ -87,8 +87,40 @@ test('accepts HMAC-SHA256 and bearer auth and rejects invalid credentials', () =
   }
 });
 
+test('the ingress refuses alert-supplied strike and expiry policy', () => {
+  // Migration requirement: TradingView no longer has any authority over strike
+  // selection or expiry. Both are refused at the ingress rather than quietly
+  // ignored, so an operator whose alert still sends them finds out immediately.
+  const store = new TradingViewStore(":memory:", { clock: () => NOW });
+  try {
+    for (const [index, [overrides, code]] of [
+      [{ strike_policy: { type: 'TARGET_RANGE' } }, 'STRIKE_POLICY_NOT_ALLOWED'],
+      [{ strike_policy: { type: 'ATM_OFFSET', offset: 2 } }, 'STRIKE_POLICY_NOT_ALLOWED'],
+      [{ target_dte: 0 }, 'EXPIRY_POLICY_NOT_ALLOWED'],
+      [{ target_dte: 7 }, 'EXPIRY_POLICY_NOT_ALLOWED'],
+    ].entries()) {
+      assert.throws(
+        () => ingress(store).handle({
+          headers: { authorization: `Bearer ${SECRET}` },
+          rawBody: body({ alert_id: `selection-${index}` , ...overrides }),
+        }),
+        (error) => error instanceof WebhookError && error.code === code && error.statusCode === 400,
+        `expected an alert-supplied selection field to be refused as ${code}`,
+      );
+    }
+  } finally {
+    store.close();
+  }
+});
+
 test('strict validation enforces schema, fields, enum, body age, and clock skew', () => {
-  assert.deepEqual(parseAndValidatePayload(body(), { now: NOW }), payload());
+  // An open alert carries no expiry or strike policy, so validation fills in the
+  // app-side defaults the profile overlay later replaces with real policy.
+  assert.deepEqual(parseAndValidatePayload(body(), { now: NOW }), {
+    ...payload(),
+    target_dte: 0,
+    strike_policy: { type: 'TARGET_RANGE' },
+  });
 
   const invalidCases = [
     [payload({ schema_version: '2' }), 'UNSUPPORTED_SCHEMA_VERSION'],

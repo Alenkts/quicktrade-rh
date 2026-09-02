@@ -87,6 +87,7 @@ class RobinhoodFakeTransport:
         self.placed_stop: list = []
         self.cancelled: list = []
         self.quote_error: Exception | None = None
+        self.option_quote_calls = 0
         self.next_fire_result: object = BrokerAcknowledgement(
             order_id="rh-real-99", client_id="rh", perm_id=None, raw_status="confirmed"
         )
@@ -108,6 +109,7 @@ class RobinhoodFakeTransport:
             raise self.quote_error
         if contract.sec_type == "STK":
             return self.underlying_quote
+        self.option_quote_calls += 1
         return Quote(self.option_bid, self.option_bid + Decimal("0.03"), NOW, "LIVE")
 
     def market_rule(self, contract):
@@ -233,6 +235,16 @@ class SyntheticStopSupervisorTests(unittest.TestCase):
         self.assertEqual(self.transport.placed_synthetic_fire, [])
         still_armed = self.protection_ledger.synthetic_armed_legs()
         self.assertEqual([row["protection_id"] for row in still_armed], [leg["protection_id"]])
+
+    def test_same_contract_stop_legs_share_one_quote_per_sweep(self):
+        leg = self._arm_stop_via_engine()
+        self.protection_ledger.synthetic_armed_legs = lambda: [leg, leg]
+
+        result = self.engine.run_synthetic_stop_supervisor()
+
+        self.assertEqual(2, result["evaluated"])
+        self.assertEqual(1, self.transport.option_quote_calls)
+        self.assertEqual([], self.transport.placed_synthetic_fire)
 
     def test_stop_fires_once_bid_breaches_trigger(self):
         leg = self._arm_stop_via_engine()

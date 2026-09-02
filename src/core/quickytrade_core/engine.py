@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from threading import RLock
+from time import perf_counter
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -26,6 +27,7 @@ from .domain import (
     BrokerTransport,
     LimitOrderRequest,
     QualifiedContract,
+    Quote,
     StopLimitOrderRequest,
 )
 from .execution_ledger import ExecutionLedger
@@ -457,6 +459,7 @@ class ExecutionEngine:
                 )
 
     def _execute_serialized(self, request: dict[str, Any]) -> ExecutionResult:
+        request_started = perf_counter()
         normalized = _parse_request(request)
         metadata = parse_management_contract(normalized)
         registry_key = normalized["idempotencyKey"]
@@ -515,6 +518,7 @@ class ExecutionEngine:
             else:
                 entry_correlation_id = _entry_reference(normalized["signal"])
                 contract, order, close_context = self._prepare_close(normalized, entry_correlation_id)
+            prepared_at = perf_counter()
             # Contract discovery and broker evidence reads can take time. Repeat
             # the age gate at the last safe boundary before the durable broker
             # call record and socket side effect.
@@ -538,7 +542,9 @@ class ExecutionEngine:
                 entry_correlation_id=entry_correlation_id,
             )
             broker_call_started = True
+            broker_started_at = perf_counter()
             acknowledgement = self.transport.place_limit_order(order)
+            broker_finished_at = perf_counter()
             result = self._submitted(correlation_id, order, acknowledgement, metadata, extra=close_context)
             self.registry.finish(
                 registry_key,
@@ -548,6 +554,15 @@ class ExecutionEngine:
                 action=action,
                 contract=_contract_to_json(contract),
                 entry_correlation_id=entry_correlation_id,
+            )
+            logger.info(
+                "Execution latency correlation=%s prepare_ms=%.1f revalidate_and_evidence_ms=%.1f "
+                "broker_ack_ms=%.1f total_ms=%.1f",
+                correlation_id,
+                (prepared_at - request_started) * 1000,
+                (broker_started_at - prepared_at) * 1000,
+                (broker_finished_at - broker_started_at) * 1000,
+                (perf_counter() - request_started) * 1000,
             )
             return result
         except (ExecutionBlocked, SelectionError) as error:
@@ -810,6 +825,8 @@ class ExecutionEngine:
             trading_class_allowlist=self.config.trading_class_allowlist,
             same_day_cutoff=self.config.same_day_entry_cutoff,
         )
+        selected_contract: QualifiedContract | None = None
+        selected_quote: Quote | None = None
         if requested_expiry is not None:
             if expiry != requested_expiry:
                 raise ExecutionBlocked(
@@ -828,11 +845,19 @@ class ExecutionEngine:
                 offset=strike_policy["offset"],
             )
         elif strike_policy["type"] == "TARGET_RANGE":
-            strike = self._choose_target_range_strike(
+            strike, selected_contract, selected_quote = self._choose_target_range_strike(
                 underlying=underlying, chain=chain, expiry=expiry, spot=spot, right=right,
+                strike_policy=strike_policy,
             )
         else:
             raise ExecutionBlocked("STRIKE_POLICY_TYPE_UNSUPPORTED", "Unsupported strike_policy type")
+        # Always re-qualify the contract right before use, regardless of
+        # whether TARGET_RANGE already qualified a candidate at this strike
+        # during its scan. `selected_quote` (reused for sizing below) is a
+        # separate optimization for price evidence only -- contract identity
+        # (tradability, market rules, multiplier) can change between the scan
+        # and order placement and must be re-verified fresh every time, the
+        # same as every other strike_policy type.
         contract = self.transport.qualify_option(
             underlying=underlying,
             expiry=expiry,
@@ -846,9 +871,33 @@ class ExecutionEngine:
         self._block_duplicate_exposure(symbol, right)
         multiplier = _positive_decimal(contract.multiplier, "CONTRACT_MULTIPLIER_INVALID")
 
-        option_quote = self.transport.quote(contract)
+        # Every per-request TARGET_RANGE override (a profile-owned guard) is
+        # resolved once here, keyed by its wire name, rather than a separate
+        # override_<field> local per field -- one place to add the next one.
+        overrides: dict[str, Decimal] = {}
+        if strike_policy.get("type") == "TARGET_RANGE":
+            for field in _TARGET_RANGE_OVERRIDE_FIELDS:
+                if strike_policy.get(field):
+                    overrides[field] = Decimal(str(strike_policy[field]))
+
+        # TARGET_RANGE already obtained and freshness-validated the selected
+        # candidate quote against the engine's global max_quote_age. Reuse it
+        # for sizing instead of paying Robinhood for the same record again.
+        # The independent final pre-submit revalidation remains unchanged,
+        # except it now applies the profile's own quote_max_age_seconds
+        # override (when present) instead of unconditionally trusting the
+        # global window the candidate scan used -- a profile asking for a
+        # tighter budget than the global default must have that budget
+        # enforced at the one gate that actually authorizes the order.
+        option_quote = selected_quote or self.transport.quote(contract)
         option_bid, option_ask = validate_quote(
-            option_quote, now=self._now(), max_age_seconds=self.config.max_quote_age.total_seconds()
+            option_quote,
+            now=self._now(),
+            max_age_seconds=(
+                float(overrides["quote_max_age_seconds"])
+                if "quote_max_age_seconds" in overrides
+                else self.config.max_quote_age.total_seconds()
+            ),
         )
         # Sizing uses the option's own fresh mid-price, the same evidence just
         # validated above -- never a client-supplied or fabricated price. The
@@ -866,7 +915,12 @@ class ExecutionEngine:
                 f"Option mid-price {mid_price} is below the configured minimum entry premium "
                 f"{self.config.min_entry_premium}",
             )
-        self._verify_option_spread(option_bid, option_ask)
+        self._verify_option_spread(
+            option_bid,
+            option_ask,
+            max_option_spread_dollars=overrides.get("max_option_spread_dollars"),
+            max_option_spread_percent=overrides.get("max_option_spread_percent"),
+        )
         rules = self._verified_market_rule(contract)
         limit_price = marketable_limit(
             action="BUY",
@@ -876,8 +930,11 @@ class ExecutionEngine:
             max_slippage_dollars=self.config.max_slippage_dollars,
             max_slippage_percent=self.config.max_slippage_percent,
         )
-        with self._strike_selection_lock:
-            max_premium_dollars = self._live_max_contract_premium_dollars
+        if "max_contract_premium_dollars" in overrides:
+            max_premium_dollars = overrides["max_contract_premium_dollars"]
+        else:
+            with self._strike_selection_lock:
+                max_premium_dollars = self._live_max_contract_premium_dollars
         if limit_price * multiplier > max_premium_dollars:
             raise ExecutionBlocked(
                 "PREMIUM_LIMIT_EXCEEDED", "The one-contract marketable limit exceeds the premium cap"
@@ -1553,15 +1610,25 @@ class ExecutionEngine:
         expiry: str,
         spot: Decimal,
         right: str,
-    ) -> Decimal:
-        # Exactly one of PREMIUM, DELTA, or LISTED_OFFSET is ever active. This
-        # is the operator's live, restart-free choice (set_strike_selection())
-        # rather than the env-configured startup default, snapshotted once
-        # here so a concurrent operator edit mid-resolution cannot mix one
-        # order's strike geometry between two different algorithms.
-        with self._strike_selection_lock:
-            metric = self._live_strike_metric
-            listed_offset_rank = self._live_strike_listed_offset_rank
+        strike_policy: dict[str, Any],
+    ) -> tuple[Decimal, QualifiedContract | None, Quote | None]:
+        # A per-request override can never be LISTED_OFFSET (rule 3 of the
+        # strike_policy wire contract rejects it), so the LISTED_OFFSET
+        # short-circuit branch below stays global-only regardless of override.
+        override_metric = strike_policy.get("target_metric")
+        metric_source = "OVERRIDE" if override_metric is not None else "GLOBAL"
+        if override_metric is not None:
+            metric = override_metric
+            listed_offset_rank = None
+        else:
+            # Exactly one of PREMIUM, DELTA, or LISTED_OFFSET is ever active. This
+            # is the operator's live, restart-free choice (set_strike_selection())
+            # rather than the env-configured startup default, snapshotted once
+            # here so a concurrent operator edit mid-resolution cannot mix one
+            # order's strike geometry between two different algorithms.
+            with self._strike_selection_lock:
+                metric = self._live_strike_metric
+                listed_offset_rank = self._live_strike_listed_offset_rank
 
         # LISTED_OFFSET is pure listed-strike geometry (same algorithm the
         # TradingView-rejected ATM_OFFSET policy always used): it takes one
@@ -1573,10 +1640,13 @@ class ExecutionEngine:
         # _prepare_open immediately after this returns, exactly like every
         # other strike_policy type.
         if metric == "LISTED_OFFSET":
-            return choose_listed_strike(chain, spot=spot, right=right, offset=listed_offset_rank)
+            return choose_listed_strike(chain, spot=spot, right=right, offset=listed_offset_rank), None, None
 
+        candidate_count = strike_policy.get("candidate_count")
+        if candidate_count is None:
+            candidate_count = self.config.strike_candidate_count
         candidates = candidate_strikes(
-            chain, spot=spot, right=right, count=self.config.strike_candidate_count,
+            chain, spot=spot, right=right, count=candidate_count,
         )
         # Candidates are qualified, then quoted, as batches of concurrently
         # outstanding broker requests (not one strike at a time) -- this is the
@@ -1602,7 +1672,9 @@ class ExecutionEngine:
             [contract for _, contract in quotable], include_greeks=need_greeks
         )
         metric_by_strike: dict[Decimal, Decimal] = {}
-        for (strike, _contract), candidate_quote in zip(quotable, quotes):
+        contract_by_strike: dict[Decimal, QualifiedContract] = {}
+        quote_by_strike: dict[Decimal, Quote] = {}
+        for (strike, candidate_contract), candidate_quote in zip(quotable, quotes):
             if candidate_quote is None:
                 continue
             try:
@@ -1618,15 +1690,37 @@ class ExecutionEngine:
                 metric_by_strike[strike] = abs(candidate_quote.delta)
             else:
                 metric_by_strike[strike] = (bid + ask) / Decimal("2")
-        return choose_strike_by_target_range(
+            contract_by_strike[strike] = candidate_contract
+            quote_by_strike[strike] = candidate_quote
+        target_range = strike_policy.get("target_range")
+        if target_range is not None:
+            lo = Decimal(str(target_range["lo"]))
+            hi = Decimal(str(target_range["hi"]))
+        else:
+            lo = self.config.strike_target_lo
+            hi = self.config.strike_target_hi
+        fallback_rule = strike_policy.get("fallback_rule")
+        if fallback_rule is None:
+            fallback_rule = "NEAREST_TO_RANGE"
+        selected_strike = choose_strike_by_target_range(
             chain,
             spot=spot,
             right=right,
-            lo=self.config.strike_target_lo,
-            hi=self.config.strike_target_hi,
-            candidate_count=self.config.strike_candidate_count,
+            lo=lo,
+            hi=hi,
+            candidate_count=candidate_count,
             metric_by_strike=metric_by_strike,
+            fallback_rule=fallback_rule,
         )
+        logger.info(
+            "Target-range scan metric=%s source=%s candidates=%d quotable=%d selected=%s",
+            metric,
+            metric_source,
+            len(candidates),
+            len(metric_by_strike),
+            selected_strike,
+        )
+        return selected_strike, contract_by_strike[selected_strike], quote_by_strike[selected_strike]
 
     def _verified_market_rule(self, contract: QualifiedContract):
         if contract.min_tick is None or contract.min_tick <= 0:
@@ -1640,7 +1734,13 @@ class ExecutionEngine:
         return rules
 
     def _verify_option_spread(
-        self, bid: Decimal, ask: Decimal, *, hard_block: bool = True
+        self,
+        bid: Decimal,
+        ask: Decimal,
+        *,
+        hard_block: bool = True,
+        max_option_spread_dollars: Decimal | None = None,
+        max_option_spread_percent: Decimal | None = None,
     ) -> dict[str, Any] | None:
         """Every order in this codebase hard-blocks on a wide bid/ask spread
         by default (``hard_block=True``, the unchanged behavior for opens,
@@ -1653,9 +1753,17 @@ class ExecutionEngine:
         operator in a now-unprotected position."""
         spread = ask - bid
         midpoint = (ask + bid) / Decimal("2")
+        # Always read both live values, even when both overrides are already
+        # supplied and neither will be used below -- an uncontended RLock
+        # read is cheap, and it removes any reliance on Python's ternary
+        # never evaluating its untaken branch: a future refactor of the two
+        # lines below can no longer turn into a live UnboundLocalError on the
+        # per-request TARGET_RANGE override path.
         with self._strike_selection_lock:
-            max_spread_dollars = self._live_max_option_spread_dollars
-            max_spread_percent = self._live_max_option_spread_percent
+            live_spread_dollars = self._live_max_option_spread_dollars
+            live_spread_percent = self._live_max_option_spread_percent
+        max_spread_dollars = max_option_spread_dollars if max_option_spread_dollars is not None else live_spread_dollars
+        max_spread_percent = max_option_spread_percent if max_option_spread_percent is not None else live_spread_percent
         exceeds_dollars = spread > max_spread_dollars
         exceeds_percent = spread / midpoint > max_spread_percent
         if not (exceeds_dollars or exceeds_percent):
@@ -2263,6 +2371,17 @@ class ExecutionEngine:
         """
         if self.ledger is None or self.protection_ledger is None:
             return {"filled": 0, "cancelled": 0}
+        # Runs on the reconciliation thread, which is now independent from
+        # the dedicated synthetic-stop-supervision thread (see __main__.py).
+        # Before that split the two always ran sequentially on one thread, so
+        # this method's read/mutate pass over protection_ledger never
+        # overlapped with run_synthetic_stop_supervisor()'s. Taking the same
+        # _execution_lock here restores that mutual exclusion rather than
+        # letting the two threads race the same ledger state concurrently.
+        with self._execution_lock:
+            return self._reconcile_protection_legs_locked()
+
+    def _reconcile_protection_legs_locked(self) -> dict[str, int]:
         filled_count = 0
         cancelled_count = 0
         filled_by_oca: dict[str, str] = {}
@@ -2415,8 +2534,7 @@ class ExecutionEngine:
         fire the ones whose trigger is breached.
 
         Robinhood has no option stop order, so this is the entire stop-loss
-        mechanism. Called from the existing periodic sweep
-        (``__main__._run_periodic_reconciliation``).
+        mechanism. Called by the dedicated low-latency supervision loop.
 
         Discipline, identical to every other broker side effect here:
 
@@ -2434,16 +2552,33 @@ class ExecutionEngine:
         if self.protection_ledger is None or self._broker_guarantees_oca():
             return result
         with self._execution_lock:
+            market_cache: dict[int, tuple[Decimal, tuple[Any, ...], datetime]] = {}
+            # Reduce-only capping (below) reads the broker's reported long
+            # quantity fresh per leg, but a SELL submitted for one leg is not
+            # guaranteed to be reflected in that broker read before a sibling
+            # leg on the *same* contract is evaluated later in this same
+            # sweep. Tracking how much this sweep has already committed to
+            # sell per contract prevents two legs from each independently
+            # selling up to the full pre-fill quantity.
+            reserved_quantity: dict[int, int] = {}
             for leg in self.protection_ledger.synthetic_armed_legs():
                 result["evaluated"] += 1
-                outcome = self._evaluate_synthetic_stop(leg)
+                outcome = self._evaluate_synthetic_stop(
+                    leg, market_cache=market_cache, reserved_quantity=reserved_quantity
+                )
                 if outcome == "FIRED":
                     result["fired"] += 1
                 elif outcome == "BLOCKED":
                     result["blocked"] += 1
         return result
 
-    def _evaluate_synthetic_stop(self, leg: dict[str, Any]) -> str:
+    def _evaluate_synthetic_stop(
+        self,
+        leg: dict[str, Any],
+        *,
+        market_cache: dict[int, tuple[Decimal, tuple[Any, ...], datetime]] | None = None,
+        reserved_quantity: dict[int, int] | None = None,
+    ) -> str:
         protection_id = leg["protection_id"]
         trigger_raw = leg.get("trigger_price")
         try:
@@ -2472,8 +2607,21 @@ class ExecutionEngine:
         # Fresh quote or nothing. A stale/absent quote must never fire a stop
         # and must never silently drop it.
         try:
-            bid = self._fresh_option_bid(contract)
-            rules = self._verified_market_rule(contract)
+            snapshot = market_cache.get(contract.con_id) if market_cache is not None else None
+            if snapshot is not None:
+                _cached_bid, _cached_rules, fetched_at = snapshot
+                # A snapshot cached earlier in this sweep is only usable for a
+                # later leg while it is still within the freshness window at
+                # the moment of *this* leg's use -- reusing it unconditionally
+                # for the rest of the sweep could silently fire (or fail to
+                # fire) on a bid older than max_quote_age.
+                if (self._now() - fetched_at).total_seconds() > self.config.max_quote_age.total_seconds():
+                    snapshot = None
+            if snapshot is None:
+                snapshot = (self._fresh_option_bid(contract), tuple(self._verified_market_rule(contract)), self._now())
+                if market_cache is not None:
+                    market_cache[contract.con_id] = snapshot
+            bid, rules, _fetched_at = snapshot
         except (SelectionError, ExecutionBlocked, BrokerDefinitiveError, BrokerAmbiguousError) as error:
             self.protection_ledger.note_synthetic_stop_blocked(
                 protection_id, reason=f"SYNTHETIC_STOP_QUOTE_UNAVAILABLE:{getattr(error, 'code', 'UNKNOWN')}"
@@ -2506,7 +2654,27 @@ class ExecutionEngine:
                 protection_id, reason="SYNTHETIC_STOP_NO_LONG_QUANTITY"
             )
             return "BLOCKED"
-        sell_quantity = min(quantity, int(long_quantity))
+        # A prior leg on this same contract, evaluated earlier in this same
+        # sweep, may have already committed to selling out of this exact
+        # long_quantity -- its SELL is not guaranteed to be reflected in the
+        # broker's reported position yet. Subtract what this sweep has
+        # already reserved so two legs on one contract can never each
+        # independently sell up to the full pre-fill quantity.
+        already_reserved = reserved_quantity.get(contract.con_id, 0) if reserved_quantity is not None else 0
+        available_quantity = int(long_quantity) - already_reserved
+        if available_quantity <= 0:
+            self.protection_ledger.note_synthetic_stop_blocked(
+                protection_id, reason="SYNTHETIC_STOP_QUANTITY_RESERVED_THIS_SWEEP"
+            )
+            return "BLOCKED"
+        sell_quantity = min(quantity, available_quantity)
+        if reserved_quantity is not None:
+            # Reserved regardless of whether the broker call below ultimately
+            # succeeds, fails, or returns SUBMISSION_UNKNOWN -- an ambiguous
+            # outcome must not free this quantity back up for a sibling leg
+            # to also claim within the same sweep. The next sweep re-reads
+            # broker evidence fresh and starts a new reservation from zero.
+            reserved_quantity[contract.con_id] = already_reserved + sell_quantity
 
         try:
             limit_price = marketable_limit(
@@ -3095,7 +3263,11 @@ def _parse_request(request: dict[str, Any]) -> dict[str, Any]:
                 exact_policy = strike.is_finite() and strike > 0
             except (TypeError, ValueError, InvalidOperation):
                 exact_policy = False
-        target_range_policy = isinstance(policy, dict) and set(policy) == {"type"} and policy["type"] == "TARGET_RANGE"
+        target_range_policy = (
+            isinstance(policy, dict)
+            and policy.get("type") == "TARGET_RANGE"
+            and _validate_target_range_policy(policy)
+        )
         if not atm_policy and not exact_policy and not target_range_policy:
             raise ExecutionBlocked(
                 "STRIKE_POLICY_INVALID",
@@ -3248,6 +3420,70 @@ def _validate_capital_per_trade_dollars(value: Any) -> str:
             f"capital_per_trade_dollars exceeds the {MAX_CAPITAL_PER_TRADE_DOLLARS} sanity ceiling",
         )
     return str(parsed)
+
+
+_TARGET_RANGE_BUNDLE_FIELDS = ("target_metric", "target_range", "candidate_count", "fallback_rule")
+_TARGET_RANGE_OVERRIDE_FIELDS = (
+    "quote_max_age_seconds",
+    "max_option_spread_dollars",
+    "max_option_spread_percent",
+    "max_contract_premium_dollars",
+)
+_TARGET_RANGE_ALLOWED_KEYS = {"type", *_TARGET_RANGE_BUNDLE_FIELDS, *_TARGET_RANGE_OVERRIDE_FIELDS}
+
+
+def _validate_target_range_policy(policy: dict[str, Any]) -> bool:
+    """Validate the optional per-request override fields on a TARGET_RANGE
+    strike_policy. Raises ExecutionBlocked("STRIKE_POLICY_INVALID", ...) on
+    any violation; returns True when the policy (with or without overrides)
+    is well-formed. Called only once `policy["type"] == "TARGET_RANGE"` has
+    already been established by the caller."""
+    if set(policy) - _TARGET_RANGE_ALLOWED_KEYS:
+        raise ExecutionBlocked("STRIKE_POLICY_INVALID", "Unsupported field on a TARGET_RANGE strike_policy")
+
+    bundle_present = [field for field in _TARGET_RANGE_BUNDLE_FIELDS if field in policy]
+    if bundle_present and len(bundle_present) != len(_TARGET_RANGE_BUNDLE_FIELDS):
+        raise ExecutionBlocked(
+            "STRIKE_POLICY_INVALID",
+            "target_metric, target_range, candidate_count, and fallback_rule must all be supplied together "
+            "on a TARGET_RANGE policy, or all omitted",
+        )
+    if bundle_present:
+        target_metric = policy["target_metric"]
+        if target_metric not in {"DELTA", "PREMIUM"}:
+            raise ExecutionBlocked("STRIKE_POLICY_INVALID", "target_metric must be DELTA or PREMIUM")
+        target_range = policy["target_range"]
+        if not isinstance(target_range, dict) or set(target_range) != {"lo", "hi"}:
+            raise ExecutionBlocked("STRIKE_POLICY_INVALID", "target_range must be an object with exactly lo and hi")
+        try:
+            lo = Decimal(str(target_range["lo"]))
+            hi = Decimal(str(target_range["hi"]))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ExecutionBlocked("STRIKE_POLICY_INVALID", "target_range lo/hi must be finite decimals") from None
+        if not lo.is_finite() or not hi.is_finite() or lo <= 0 or hi <= 0 or lo > hi:
+            raise ExecutionBlocked(
+                "STRIKE_POLICY_INVALID", "target_range lo/hi must be finite, positive, and ordered"
+            )
+        if target_metric == "DELTA" and hi > 1:
+            raise ExecutionBlocked("STRIKE_POLICY_INVALID", "target_range hi must be at most 1 when target_metric is DELTA")
+        candidate_count = policy["candidate_count"]
+        if isinstance(candidate_count, bool) or not isinstance(candidate_count, int) or not 1 <= candidate_count <= 50:
+            raise ExecutionBlocked("STRIKE_POLICY_INVALID", "candidate_count must be an integer from 1 through 50")
+        if policy["fallback_rule"] not in {"NONE", "NEAREST_TO_RANGE"}:
+            raise ExecutionBlocked("STRIKE_POLICY_INVALID", "fallback_rule must be NONE or NEAREST_TO_RANGE")
+
+    for field in _TARGET_RANGE_OVERRIDE_FIELDS:
+        if field not in policy:
+            continue
+        try:
+            value = Decimal(str(policy[field]))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ExecutionBlocked(
+                "STRIKE_POLICY_INVALID", f"{field} must be a finite, positive decimal"
+            ) from None
+        if not value.is_finite() or value <= 0:
+            raise ExecutionBlocked("STRIKE_POLICY_INVALID", f"{field} must be a finite, positive decimal")
+    return True
 
 
 def _order_ref(correlation_id: str) -> str:

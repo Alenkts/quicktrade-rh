@@ -9,6 +9,17 @@ const state = {
   toastTimer: null,
   profiles: [],
   activeProfileId: null,
+  strategyProfiles: [],
+  strategyProfileEditingId: null,
+  strategyProfileDirty: false,
+  strategyProfileDeleteArmedUntil: 0,
+  strategyProfilesAvailable: false,
+  // True once the operator has made ANY explicit choice on the strategy
+  // profile picker (selected one, explicitly deselected via the blank
+  // option, or started a new profile) -- distinguishes that from "nothing
+  // chosen yet" so the ~3s poll's auto-select-first-profile convenience
+  // never overrides a deliberate deselection.
+  strategyProfileUserChoiceMade: false,
   managementDefaults: null,
   tradingviewOwnership: null,
   activeTrades: [],
@@ -45,6 +56,10 @@ const state = {
   // used everywhere else in this app.
   pendingCloseRequestIds: new Map(),
   pendingFlatten: null,
+  // Pending stop/restart action while a custom <dialog> is visible. Embedded
+  // web views do not reliably implement window.confirm, and stopping the core
+  // disables the app-held option stop supervisor while Robinhood positions remain.
+  pendingCoreProcessAction: null,
   // GET /api/reconciliation proxy result -- the "why is this blocked" panel
   // (see renderReconciliation) reads this to surface an unresolved
   // submission/protection/management-transition outcome, exactly the class
@@ -516,6 +531,189 @@ function renderManagementDefaults() {
     ? 'Changing a default affects future app-owned intents only. Existing trade instructions are immutable without a reconciled management action. Autosend submits a manual entry to the broker immediately after a successful preview, with no further click.'
     : 'Management defaults are unavailable. The app will not infer an exit-management policy.');
   renderManualDesk();
+}
+
+const STRATEGY_PROFILE_DEFAULTS = Object.freeze({
+  strategy_id: '',
+  name: '',
+  enabled: true,
+  symbol_scope: [],
+  right: 'BOTH',
+  expiry_mode: 'ZERO_DTE',
+  target_dte: 0,
+  target_metric: 'DELTA',
+  target_range: { lo: '0.35', hi: '0.45' },
+  window_size: 12,
+  quote_max_age_seconds: '5',
+  max_option_spread_dollars: '0.25',
+  max_option_spread_percent: '8',
+  max_contract_premium_dollars: null,
+  capital_per_trade: '2000',
+  max_contracts: 5,
+  fallback_rule: 'NONE',
+});
+
+function updateStrategyExpiryField() {
+  $('#strategyTargetDteField').hidden = $('#strategyExpiryMode').value !== 'EXACT_DTE';
+}
+
+function writeStrategyProfileForm(profile = STRATEGY_PROFILE_DEFAULTS) {
+  $('#strategyId').value = profile.strategy_id || '';
+  $('#strategyId').disabled = Boolean(state.strategyProfileEditingId);
+  $('#strategyName').value = profile.name || '';
+  $('#strategyEnabled').checked = profile.enabled !== false;
+  $('#strategySymbols').value = (profile.symbol_scope || []).join(', ');
+  $('#strategyRight').value = profile.right || 'BOTH';
+  $('#strategyMetric').value = profile.target_metric || 'DELTA';
+  $('#strategyExpiryMode').value = profile.expiry_mode || 'ZERO_DTE';
+  $('#strategyTargetDte').value = profile.target_dte ?? 0;
+  $('#strategyRangeLo').value = profile.target_range?.lo ?? '0.35';
+  $('#strategyRangeHi').value = profile.target_range?.hi ?? '0.45';
+  $('#strategyWindowSize').value = profile.window_size ?? 12;
+  $('#strategyFallback').value = profile.fallback_rule || 'NONE';
+  $('#strategyQuoteMaxAge').value = profile.quote_max_age_seconds ?? '5';
+  $('#strategyMaxSpreadDollars').value = profile.max_option_spread_dollars ?? '0.25';
+  $('#strategyMaxSpreadPercent').value = profile.max_option_spread_percent ?? '8';
+  $('#strategyPremiumCap').value = profile.max_contract_premium_dollars ?? '';
+  $('#strategyCapital').value = profile.capital_per_trade ?? '2000';
+  $('#strategyMaxContracts').value = profile.max_contracts ?? 5;
+  updateStrategyExpiryField();
+}
+
+function renderStrategyProfiles() {
+  const profiles = state.strategyProfiles;
+  const picker = $('#strategyProfileSelect');
+  const prior = state.strategyProfileEditingId;
+  clear(picker);
+  appendOption(picker, '', profiles.length ? 'Select a profile' : 'No profiles configured');
+  for (const profile of profiles) {
+    appendOption(
+      picker,
+      profile.strategy_id,
+      `${profile.enabled ? '●' : '○'} ${profile.name} · ${profile.strategy_id}`,
+      profile.strategy_id === prior,
+    );
+  }
+
+  if (prior && !profiles.some((profile) => profile.strategy_id === prior)) {
+    state.strategyProfileEditingId = null;
+  }
+  picker.value = state.strategyProfileEditingId || '';
+  picker.disabled = !state.strategyProfilesAvailable || state.strategyProfileDirty;
+  $('#newStrategyProfile').disabled = !state.strategyProfilesAvailable || state.strategyProfileDirty;
+  $('#saveStrategyProfile').disabled = !state.strategyProfilesAvailable;
+  $('#deleteStrategyProfile').disabled = !state.strategyProfilesAvailable || !state.strategyProfileEditingId;
+
+  const enabledCount = profiles.filter((profile) => profile.enabled).length;
+  const pill = $('#strategyProfilesPill');
+  pill.textContent = !state.strategyProfilesAvailable
+    ? 'UNAVAILABLE'
+    : profiles.length === 0
+      ? 'NOT CONFIGURED'
+      : `${enabledCount} ENABLED`;
+  pill.className = `status-pill ${state.strategyProfilesAvailable && enabledCount > 0 ? 'ok' : 'blocked'}`;
+
+  // The runtime refreshes every three seconds. Never repopulate controls while
+  // the operator is typing; only an explicit select/new/save changes the form.
+  if (!state.strategyProfileDirty) {
+    const selected = profiles.find((profile) => profile.strategy_id === state.strategyProfileEditingId);
+    writeStrategyProfileForm(selected || STRATEGY_PROFILE_DEFAULTS);
+  }
+  $('#strategyProfileDirty').hidden = !state.strategyProfileDirty;
+  setText('#strategyProfileNote', !state.strategyProfilesAvailable
+    ? 'Strategy profiles are unavailable. TradingView entries remain fail-closed.'
+    : state.strategyProfileDirty
+      ? 'Review the pending profile and save it before leaving this section.'
+      : state.strategyProfileEditingId
+        ? 'Saved policy. Changes affect future entries only; existing trade instructions are immutable.'
+        : 'Create and enable a profile whose strategy ID, symbol, and option side match the TradingView alert.');
+}
+
+function strategyProfilePayload() {
+  const expiryMode = $('#strategyExpiryMode').value;
+  const premiumCap = $('#strategyPremiumCap').value.trim();
+  const profile = {
+    strategy_id: $('#strategyId').value.trim(),
+    name: $('#strategyName').value.trim(),
+    enabled: $('#strategyEnabled').checked,
+    symbol_scope: [...new Set($('#strategySymbols').value
+      .split(',')
+      .map((symbol) => symbol.trim().toUpperCase())
+      .filter(Boolean))],
+    right: $('#strategyRight').value,
+    expiry_mode: expiryMode,
+    resolution_mode: 'TARGET_RANGE',
+    target_metric: $('#strategyMetric').value,
+    target_range: {
+      lo: $('#strategyRangeLo').value.trim(),
+      hi: $('#strategyRangeHi').value.trim(),
+    },
+    window_size: Number($('#strategyWindowSize').value),
+    quote_max_age_seconds: $('#strategyQuoteMaxAge').value.trim(),
+    max_option_spread_dollars: $('#strategyMaxSpreadDollars').value.trim(),
+    max_option_spread_percent: $('#strategyMaxSpreadPercent').value.trim(),
+    capital_per_trade: $('#strategyCapital').value.trim(),
+    max_contracts: Number($('#strategyMaxContracts').value),
+    fallback_rule: $('#strategyFallback').value,
+  };
+  if (expiryMode === 'EXACT_DTE') profile.target_dte = Number($('#strategyTargetDte').value);
+  if (premiumCap) profile.max_contract_premium_dollars = premiumCap;
+  return profile;
+}
+
+async function saveStrategyProfile(event) {
+  event.preventDefault();
+  const button = $('#saveStrategyProfile');
+  button.disabled = true;
+  try {
+    const payload = strategyProfilePayload();
+    const result = await api('/api/strategy-profiles', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    state.strategyProfiles = result.profiles || [];
+    state.strategyProfileEditingId = payload.strategy_id;
+    state.strategyProfileDirty = false;
+    notify(`Strategy profile ${payload.strategy_id} saved. Future matching alerts use this policy.`);
+    renderStrategyProfiles();
+  } catch (error) {
+    notify(`${error.code ? `${error.code}: ` : ''}${error.message}`);
+    setText('#strategyProfileNote', `${error.code ? `${error.code}: ` : ''}${error.message}`);
+  } finally {
+    button.disabled = !state.strategyProfilesAvailable;
+  }
+}
+
+async function deleteStrategyProfile() {
+  const strategyId = state.strategyProfileEditingId;
+  if (!strategyId) return;
+  const button = $('#deleteStrategyProfile');
+  const now = Date.now();
+  // Two-click confirmation avoids an accidental destructive action without a
+  // browser-native confirm dialog (unsupported in the app's WKWebView).
+  if (state.strategyProfileDeleteArmedUntil < now) {
+    state.strategyProfileDeleteArmedUntil = now + 5_000;
+    button.textContent = 'CLICK AGAIN TO DELETE';
+    setTimeout(() => {
+      if (Date.now() >= state.strategyProfileDeleteArmedUntil) button.textContent = 'DELETE';
+    }, 5_100);
+    return;
+  }
+  button.disabled = true;
+  try {
+    const result = await api(`/api/strategy-profiles/${encodeURIComponent(strategyId)}`, { method: 'DELETE' });
+    state.strategyProfiles = result.profiles || [];
+    state.strategyProfileEditingId = null;
+    state.strategyProfileDirty = false;
+    state.strategyProfileDeleteArmedUntil = 0;
+    button.textContent = 'DELETE';
+    notify(`Strategy profile ${strategyId} deleted. Matching alerts are now blocked unless another profile authorizes them.`);
+    renderStrategyProfiles();
+  } catch (error) {
+    notify(`${error.code ? `${error.code}: ` : ''}${error.message}`);
+    button.disabled = false;
+  }
 }
 
 function managementLabel(trade) {
@@ -1021,10 +1219,11 @@ async function loadOperatorState() {
     api('/api/connection-profiles'),
     api('/api/management/defaults'),
     api('/api/tradingview/ownership'),
+    api('/api/strategy-profiles'),
     api('/api/trades/active'),
     api('/api/trades/closed-today'),
   ]);
-  const [profiles, defaults, ownership, trades, closedTrades] = results;
+  const [profiles, defaults, ownership, strategyProfiles, trades, closedTrades] = results;
   state.operatorApisAvailable = results.some((result) => result.status === 'fulfilled');
   if (profiles.status === 'fulfilled') {
     state.profiles = profiles.value.items || [];
@@ -1035,6 +1234,20 @@ async function loadOperatorState() {
   }
   state.managementDefaults = defaults.status === 'fulfilled' ? defaults.value : null;
   state.tradingviewOwnership = ownership.status === 'fulfilled' ? ownership.value : null;
+  state.strategyProfilesAvailable = strategyProfiles.status === 'fulfilled';
+  if (strategyProfiles.status === 'fulfilled') {
+    state.strategyProfiles = strategyProfiles.value.profiles || [];
+    if (
+      !state.strategyProfileUserChoiceMade
+      && !state.strategyProfileEditingId
+      && !state.strategyProfileDirty
+      && state.strategyProfiles.length > 0
+    ) {
+      state.strategyProfileEditingId = state.strategyProfiles[0].strategy_id;
+    }
+  } else {
+    state.strategyProfiles = [];
+  }
   if (trades.status === 'fulfilled') {
     // positionsStatus (not the presence of `items`) is the single source of
     // truth for "confirmed empty" vs. "unavailable" -- see renderActiveTrades.
@@ -1075,6 +1288,7 @@ async function loadOperatorState() {
   renderRuntime();
   renderProfiles();
   renderManagementDefaults();
+  renderStrategyProfiles();
   renderActiveTrades();
   renderClosedTrades();
   // Position and protection reads finish after the alert fetch. Recompute
@@ -1234,7 +1448,11 @@ async function saveStrikeSelection(button) {
     // only when the operator actually entered something, so leaving these
     // blank never overwrites the live value with garbage.
     if (dollarsValue) body.maxOptionSpreadDollars = Number(dollarsValue).toFixed(2);
-    if (percentValue) body.maxOptionSpreadPercent = (Number(percentValue) / 100).toFixed(4);
+    // Precision matches src/strategy/profiles.js's profileToSignalOverlay,
+    // which performs the identical 0-100->0-1 conversion for a Strategy
+    // Profile's own spread-percent guard -- keep the two in sync if this
+    // ever changes; a mismatch here previously let the two diverge silently.
+    if (percentValue) body.maxOptionSpreadPercent = (Number(percentValue) / 100).toFixed(6);
     if (premiumValue) body.maxContractPremiumDollars = Number(premiumValue).toFixed(2);
     const result = await api('/api/strike-selection', {
       method: 'PUT',
@@ -2293,12 +2511,6 @@ async function loadCoreProcess() {
 }
 
 async function coreProcessAction(action, button) {
-  if (action === 'stop' && state.activeTrades && state.activeTrades.length > 0) {
-    const confirmed = window.confirm(
-      `WARNING: Active positions exist (${state.activeTrades.length}). Stopping the execution core terminates synthetic stop-loss supervision and active protection monitoring. Stop execution core anyway?`
-    );
-    if (!confirmed) return;
-  }
   button.disabled = true;
   try {
     const result = await api(`/api/core/process/${action}`, { method: 'POST' });
@@ -2313,6 +2525,19 @@ async function coreProcessAction(action, button) {
   } finally {
     button.disabled = false;
   }
+}
+
+function requestCoreProcessAction(action, button) {
+  const interruptsProtection = ['stop', 'restart'].includes(action)
+    && state.activeTrades.length > 0;
+  if (!interruptsProtection) {
+    coreProcessAction(action, button);
+    return;
+  }
+  state.pendingCoreProcessAction = { action, button };
+  $('#coreProcessConfirmSummary').textContent = `${state.activeTrades.length} active position${state.activeTrades.length === 1 ? '' : 's'} detected. ${action === 'restart' ? 'Restarting briefly interrupts' : 'Stopping disables'} synthetic stop-loss supervision and active protection monitoring.`;
+  $('#confirmCoreProcessAction').textContent = action === 'restart' ? 'RESTART CORE' : 'STOP CORE';
+  $('#coreProcessConfirmDialog').showModal();
 }
 
 async function saveManagementDefaults() {
@@ -2421,12 +2646,27 @@ $('#clearOperatorErrors').addEventListener('click', () => {
 // core's state makes available, so the click can never mean "start" while the
 // button reads STOP.
 $('#toggleCoreProcess').addEventListener('click', (event) => {
-  coreProcessAction(event.target.dataset.action === 'stop' ? 'stop' : 'start', event.target);
+  requestCoreProcessAction(event.target.dataset.action === 'stop' ? 'stop' : 'start', event.target);
 });
-$('#restartCoreProcess').addEventListener('click', (event) => coreProcessAction('restart', event.target));
+$('#restartCoreProcess').addEventListener('click', (event) => requestCoreProcessAction('restart', event.target));
 $('#robinhoodLaunchLogin')?.addEventListener('click', (event) => robinhoodLaunchLogin(event.target));
 $('#robinhoodCancelLogin')?.addEventListener('click', () => robinhoodCancelLogin());
 $('#robinhoodLogout')?.addEventListener('click', (event) => robinhoodLogout(event.target));
+
+const closeCoreProcessModal = () => {
+  state.pendingCoreProcessAction = null;
+  $('#coreProcessConfirmDialog').close();
+};
+$('#cancelCoreProcessAction').addEventListener('click', closeCoreProcessModal);
+$('#closeCoreProcessDialog').addEventListener('click', closeCoreProcessModal);
+$('#coreProcessConfirmDialog').addEventListener('click', (event) => {
+  if (event.target === $('#coreProcessConfirmDialog')) closeCoreProcessModal();
+});
+$('#confirmCoreProcessAction').addEventListener('click', () => {
+  const pending = state.pendingCoreProcessAction;
+  closeCoreProcessModal();
+  if (pending) coreProcessAction(pending.action, pending.button);
+});
 
 $('#flattenConfirmInput').addEventListener('input', (event) => {
   // Exact match, case-sensitive and untrimmed. The label says "Type FLATTEN";
@@ -2516,6 +2756,35 @@ $('#profileSelect').addEventListener('change', async (event) => {
   await activateProfile(state.activeProfileId);
 });
 $('#saveProfile').addEventListener('click', saveProfile);
+$('#strategyProfileSelect').addEventListener('change', (event) => {
+  state.strategyProfileEditingId = event.target.value || null;
+  state.strategyProfileDirty = false;
+  state.strategyProfileDeleteArmedUntil = 0;
+  state.strategyProfileUserChoiceMade = true;
+  $('#deleteStrategyProfile').textContent = 'DELETE';
+  renderStrategyProfiles();
+});
+$('#newStrategyProfile').addEventListener('click', () => {
+  state.strategyProfileEditingId = null;
+  state.strategyProfileDirty = true;
+  state.strategyProfileUserChoiceMade = true;
+  state.strategyProfileDeleteArmedUntil = 0;
+  $('#strategyProfileSelect').value = '';
+  $('#deleteStrategyProfile').textContent = 'DELETE';
+  writeStrategyProfileForm(STRATEGY_PROFILE_DEFAULTS);
+  renderStrategyProfiles();
+  $('#strategyId').focus();
+});
+$('#strategyProfileForm').addEventListener('input', () => {
+  state.strategyProfileDirty = true;
+  $('#strategyProfileSelect').disabled = true;
+  $('#newStrategyProfile').disabled = true;
+  $('#strategyProfileDirty').hidden = false;
+  setText('#strategyProfileNote', 'Review the pending profile and save it before leaving this section.');
+});
+$('#strategyExpiryMode').addEventListener('change', updateStrategyExpiryField);
+$('#strategyProfileForm').addEventListener('submit', saveStrategyProfile);
+$('#deleteStrategyProfile').addEventListener('click', deleteStrategyProfile);
 $('#manualStrikeSelection').addEventListener('change', renderManualDesk);
 $('#manualTradeForm').addEventListener('submit', reviewManualTrade);
 $('#manualTradeForm').addEventListener('input', () => renderTradePreview(null));
